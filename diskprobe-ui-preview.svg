@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1050" viewBox="0 0 1600 1050" role="img" aria-labelledby="title description">
+  <title id="title">DiskProbe GUI — dark theme preview</title>
+  <desc id="description">Illustrative preview of the updated DiskProbe scan screen, including device selection, evidence exports, assessment cards, report tabs, and evidence inventory. Sample values are fictional.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#101a2b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4f9cf5"/>
+      <stop offset="1" stop-color="#70b7ff"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#020617" flood-opacity=".28"/>
+    </filter>
+    <style>
+      text { font-family: "Segoe UI", Arial, sans-serif; fill: #e6edf7; }
+      .muted { fill: #91a1b7; }
+      .faint { fill: #6f8097; }
+      .blue { fill: #77b8ff; }
+      .green { fill: #66d6a5; }
+      .amber { fill: #f0bf67; }
+      .red { fill: #ff7b82; }
+      .mono { font-family: Consolas, "Courier New", monospace; }
+      .small { font-size: 13px; }
+      .body { font-size: 15px; }
+      .label { font-size: 12px; font-weight: 700; letter-spacing: 1.1px; }
+      .heading { font-size: 20px; font-weight: 650; }
+      .card { fill: #121e30; stroke: #24354d; stroke-width: 1; }
+      .row { fill: #142237; }
+      .line { stroke: #273951; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="1050" fill="url(#background)"/>
+  <rect x="0" y="0" width="1600" height="76" fill="#101a2a"/>
+  <line x1="0" y1="75.5" x2="1600" y2="75.5" stroke="#26364c"/>
+
+  <g transform="translate(30 20)">
+    <rect width="38" height="38" rx="11" fill="url(#accent)"/>
+    <path d="M11 12h16v4H11zm0 7h16v4H11zm0 7h10v4H11z" fill="#071426"/>
+    <circle cx="27" cy="28" r="3" fill="#071426"/>
+  </g>
+  <text x="82" y="39" font-size="21" font-weight="700">DiskProbe</text>
+  <text x="82" y="58" class="small muted">DISK FORENSICS WORKSPACE</text>
+
+  <rect x="362" y="18" width="142" height="40" rx="10" fill="#1e3b5d"/>
+  <text x="433" y="43" text-anchor="middle" class="body" font-weight="600">Scan device</text>
+  <text x="537" y="43" class="body muted">Manifest diff</text>
+
+  <rect x="1324" y="20" width="116" height="34" rx="17" fill="#153d35"/>
+  <circle cx="1343" cy="37" r="5" fill="#66d6a5"/>
+  <text x="1356" y="42" class="small green" font-weight="700">ELEVATED</text>
+  <rect x="1454" y="18" width="118" height="38" rx="9" fill="#19283c" stroke="#33465f"/>
+  <text x="1513" y="42" text-anchor="middle" class="small">Light theme</text>
+
+  <!-- Device and scan controls -->
+  <rect x="28" y="98" width="330" height="922" rx="16" class="card" filter="url(#shadow)"/>
+  <text x="52" y="137" class="heading">Storage media</text>
+  <rect x="267" y="113" width="68" height="30" rx="8" fill="#1a2c42" stroke="#30455f"/>
+  <text x="301" y="133" text-anchor="middle" class="small">Refresh</text>
+  <text x="52" y="166" class="small muted">Select a detected drive or enter a device path.</text>
+
+  <rect x="44" y="185" width="298" height="116" rx="11" fill="#162943" stroke="#4b9cf2" stroke-width="1.5"/>
+  <rect x="57" y="200" width="48" height="23" rx="6" fill="#1a4265"/>
+  <text x="81" y="216" text-anchor="middle" class="label blue">NVME</text>
+  <text x="116" y="217" class="body" font-weight="650">\\.\PhysicalDrive0</text>
+  <text x="58" y="244" class="small">Example NVMe SSD</text>
+  <text x="58" y="265" class="small muted">1.00 TB  ·  Serial: SAMPLE-0001</text>
+  <text x="58" y="286" class="small muted">Bus: NVMe  ·  Fixed disk</text>
+
+  <rect x="44" y="312" width="298" height="88" rx="11" fill="#101b2b" stroke="#263951"/>
+  <rect x="57" y="326" width="48" height="23" rx="6" fill="#273447"/>
+  <text x="81" y="342" text-anchor="middle" class="label muted">SATA</text>
+  <text x="116" y="343" class="body" font-weight="600">\\.\PhysicalDrive1</text>
+  <text x="58" y="370" class="small muted">Example SATA drive  ·  512 GB</text>
+  <text x="58" y="389" class="small muted">Serial: SAMPLE-0002</text>
+
+  <text x="52" y="435" class="label muted">DEVICE PATH</text>
+  <rect x="44" y="447" width="298" height="40" rx="8" fill="#0b1422" stroke="#30435a"/>
+  <text x="58" y="472" class="small mono">\\.\PhysicalDrive0</text>
+
+  <text x="52" y="526" class="heading">Scan options</text>
+  <rect x="52" y="545" width="18" height="18" rx="4" fill="#347fd0"/>
+  <path d="M56 554l4 4 7-8" fill="none" stroke="#fff" stroke-width="2"/>
+  <text x="82" y="559" class="body">Full media scan (SHA-256)</text>
+  <rect x="52" y="577" width="18" height="18" rx="4" fill="#347fd0"/>
+  <path d="M56 586l4 4 7-8" fill="none" stroke="#fff" stroke-width="2"/>
+  <text x="82" y="591" class="body">Write block manifest</text>
+  <text x="52" y="621" class="small muted">Manifest output</text>
+  <rect x="44" y="631" width="298" height="38" rx="8" fill="#0b1422" stroke="#30435a"/>
+  <text x="56" y="655" class="small mono muted">diskprobe_manifest.json</text>
+
+  <rect x="44" y="696" width="298" height="48" rx="11" fill="url(#accent)"/>
+  <text x="193" y="726" text-anchor="middle" font-size="16" fill="#071426" font-weight="700">Start scan</text>
+  <rect x="44" y="766" width="298" height="1" fill="#263951"/>
+  <text x="52" y="797" class="label muted">COLLECTION NOTES</text>
+  <text x="52" y="825" class="small muted">Raw-device access needs elevation.</text>
+  <text x="52" y="847" class="small muted">Media scans read the full device.</text>
+  <text x="52" y="869" class="small muted">Unavailable commands are recorded</text>
+  <text x="52" y="889" class="small muted">as source-level evidence.</text>
+
+  <!-- Main content -->
+  <rect x="382" y="98" width="1190" height="922" rx="16" class="card" filter="url(#shadow)"/>
+  <text x="412" y="137" class="heading">Scan overview</text>
+  <text x="412" y="163" class="small muted">Device: \\.\PhysicalDrive0  ·  Scan ID: example session  ·  Completed</text>
+  <rect x="1410" y="114" width="133" height="30" rx="15" fill="#17392f"/>
+  <circle cx="1428" cy="129" r="5" fill="#66d6a5"/>
+  <text x="1441" y="134" class="small green" font-weight="650">COMPLETE</text>
+
+  <rect x="412" y="184" width="1130" height="88" rx="12" fill="#101b2b" stroke="#263951"/>
+  <text x="432" y="211" class="body" font-weight="650">Scan stages</text>
+  <text x="432" y="246" class="small muted">Identify</text>
+  <text x="606" y="246" class="small muted">Health logs</text>
+  <text x="812" y="246" class="small muted">Timeline</text>
+  <text x="986" y="246" class="small muted">Media hash</text>
+  <text x="1208" y="246" class="small muted">Assessment</text>
+  <line x1="438" y1="230" x2="1509" y2="230" stroke="#2d415a" stroke-width="4" stroke-linecap="round"/>
+  <line x1="438" y1="230" x2="1509" y2="230" stroke="url(#accent)" stroke-width="4" stroke-linecap="round"/>
+  <g fill="#66d6a5" stroke="#0f1b2b" stroke-width="3">
+    <circle cx="438" cy="230" r="8"/><circle cx="650" cy="230" r="8"/>
+    <circle cx="862" cy="230" r="8"/><circle cx="1074" cy="230" r="8"/>
+    <circle cx="1286" cy="230" r="8"/><circle cx="1509" cy="230" r="8"/>
+  </g>
+  <text x="1499" y="211" class="small green" text-anchor="end">100% · 1.00 TB scanned</text>
+
+  <text x="412" y="314" class="heading">Prior-use assessment</text>
+  <g filter="url(#shadow)">
+    <rect x="412" y="328" width="353" height="88" rx="12" fill="#14253a" stroke="#2c4360"/>
+    <rect x="781" y="328" width="353" height="88" rx="12" fill="#14253a" stroke="#2c4360"/>
+    <rect x="1150" y="328" width="392" height="88" rx="12" fill="#14253a" stroke="#2c4360"/>
+  </g>
+  <text x="432" y="353" class="label muted">ASSESSMENT</text>
+  <text x="432" y="384" font-size="20" font-weight="700" class="amber">Inconclusive</text>
+  <text x="432" y="404" class="small muted">Heuristic, not proof of device history</text>
+  <text x="801" y="353" class="label muted">PRIOR-USE SCORE</text>
+  <text x="801" y="384" font-size="20" font-weight="700">18 / 100</text>
+  <text x="801" y="404" class="small muted">Based on recorded indicators</text>
+  <text x="1170" y="353" class="label muted">ANOMALIES</text>
+  <text x="1170" y="384" font-size="20" font-weight="700" class="amber">1 finding</text>
+  <text x="1170" y="404" class="small muted">Review the Anomalies tab</text>
+  <rect x="412" y="432" width="1130" height="8" rx="4" fill="#24354c"/>
+  <rect x="412" y="432" width="204" height="8" rx="4" fill="#e1ae53"/>
+  <text x="412" y="461" class="small muted">Accessible device evidence only — not proof of prior use, secure erasure, or hidden internal data.</text>
+
+  <text x="412" y="501" class="heading">Evidence exports</text>
+  <rect x="412" y="514" width="665" height="42" rx="8" fill="#0b1422" stroke="#30435a"/>
+  <text x="428" y="540" class="small muted">Report JSON</text>
+  <text x="528" y="540" class="small mono">diskprobe_report.json</text>
+  <rect x="1088" y="514" width="200" height="42" rx="8" fill="#15283e" stroke="#30455f"/>
+  <text x="1188" y="540" text-anchor="middle" class="small">Browse...</text>
+  <rect x="1300" y="514" width="242" height="42" rx="8" fill="#275f9b"/>
+  <text x="1421" y="540" text-anchor="middle" class="small" font-weight="650">Save report JSON</text>
+  <text x="412" y="578" class="small muted">Structured findings and raw JSON</text>
+  <rect x="412" y="588" width="665" height="42" rx="8" fill="#0b1422" stroke="#30435a"/>
+  <text x="428" y="614" class="small muted">Process log</text>
+  <text x="528" y="614" class="small mono">diskprobe_evidence.log</text>
+  <rect x="1088" y="588" width="200" height="42" rx="8" fill="#15283e" stroke="#30455f"/>
+  <text x="1188" y="614" text-anchor="middle" class="small">Browse...</text>
+  <rect x="1300" y="588" width="242" height="42" rx="8" fill="#275f9b"/>
+  <text x="1421" y="614" text-anchor="middle" class="small" font-weight="650">Save audit log</text>
+  <text x="412" y="652" class="small muted">Timestamped UTC probe results, warnings, and command errors</text>
+
+  <line x1="412" y1="674" x2="1542" y2="674" class="line"/>
+  <g font-size="13" font-weight="600">
+    <rect x="412" y="688" width="88" height="34" rx="8" fill="#1e3b5d"/>
+    <text x="456" y="710" text-anchor="middle" class="blue">Overview</text>
+    <text x="530" y="710" class="muted">Identity</text>
+    <text x="608" y="710" class="muted">SMART</text>
+    <text x="680" y="710" class="muted">FARM</text>
+    <text x="748" y="710" class="muted">HPA / DCO</text>
+    <text x="846" y="710" class="muted">NVMe</text>
+    <text x="910" y="710" class="muted">Timeline</text>
+    <text x="1000" y="710" class="muted">Media</text>
+    <text x="1067" y="710" class="muted">Anomalies</text>
+    <text x="1165" y="710" class="muted">Raw JSON</text>
+  </g>
+  <line x1="412" y1="731" x2="1542" y2="731" class="line"/>
+
+  <text x="412" y="765" class="heading">Evidence inventory</text>
+  <text x="412" y="789" class="small muted">Source status is explicit; command-level details remain in the exported process log.</text>
+  <rect x="412" y="804" width="1130" height="34" rx="6" fill="#1a2b40"/>
+  <text x="430" y="826" class="label muted">SOURCE</text>
+  <text x="650" y="826" class="label muted">STATUS</text>
+  <text x="820" y="826" class="label muted">COLLECTED EVIDENCE</text>
+
+  <g class="body">
+    <rect x="412" y="840" width="1130" height="37" class="row"/>
+    <text x="430" y="864" font-weight="600">Device identity</text>
+    <text x="650" y="864" class="green" font-weight="650">Collected</text>
+    <text x="820" y="864" class="muted">Example NVMe SSD · sample serial · firmware and capacity</text>
+
+    <rect x="412" y="877" width="1130" height="37" fill="#101b2b"/>
+    <text x="430" y="901" font-weight="600">SMART</text>
+    <text x="650" y="901" class="green" font-weight="650">Collected</text>
+    <text x="820" y="901" class="muted">24 attributes · 1,240 power-on hours · 31 C</text>
+
+    <rect x="412" y="914" width="1130" height="37" class="row"/>
+    <text x="430" y="938" font-weight="600">HPA / DCO</text>
+    <text x="650" y="938" class="amber" font-weight="650">Partial</text>
+    <text x="820" y="938" class="muted">HPA not suspected · DCO unknown (device did not return data)</text>
+
+    <rect x="412" y="951" width="1130" height="37" fill="#101b2b"/>
+    <text x="430" y="975" font-weight="600">Raw media</text>
+    <text x="650" y="975" class="green" font-weight="650">Completed</text>
+    <text x="820" y="975" class="muted">1.00 TB scanned · 0 read-error chunks · SHA-256 recorded</text>
+  </g>
+  <text x="1540" y="1007" text-anchor="end" class="small faint">Illustrative preview · fictional sample data</text>
+</svg>

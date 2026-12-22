@@ -1,0 +1,183 @@
+# Rust build artifacts
+/target
+
+# Compiled binaries
+*.exe
+*.dll
+*.dylib
+*.so
+*.rlib
+*.rmeta
+*.o
+*.obj
+*.a
+*.lib
+
+# Debug symbols and intermediate files
+*.pdb
+*.ilk
+*.exp
+*.map
+*.lst
+
+# Installers and packages
+*.msi
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
+*.deb
+*.rpm
+*.dmg
+*.pkg
+*.snap
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+Thumbs.db:encryptable:$DATA
+Desktop.ini
+desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.sublime-*
+*.code-workspace
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.userprefs
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+*.cache
+
+# Node.js (if any frontend components)
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+out/
+output/
+
+# Environment files
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Rust specific
+Cargo.toml.orig
+Cargo.lock.orig
+
+# Backup files
+*.bak
+*.backup
+*.orig
+*.rej
+*.patch
+
+# Report files (JSON reports should not be committed)
+*.json
+!Cargo.toml
+!Cargo.lock
+!package.json
+!package-lock.json
+!tsconfig.json
+!jsconfig.json
+!.vscode/settings.json
+!*.json.example
+!*.json.template
+
+# Profiling and debugging files
+*.prof
+*.profraw
+*.gcda
+*.gcno
+*.gcov
+
+# Testing
+coverage/
+.nyc_output/
+*.lcov
+
+# Language-specific
+*.class
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+*.egg
+.eggs/
+*.whl
+*.gem
+.bundle/
+vendor/bundle/
+.tox/
+.coverage
+
+# Docker
+.dockerignore
+docker-compose.override.yml
+
+# Kubernetes
+*.kubeconfig
+
+# Secrets and credentials
+*.key
+*.pem
+*.crt
+*.cer
+*.p12
+*.pfx
+secrets/
+credentials/
+
+# Large binary files
+*.iso
+*.img
+*.bin
+*.dat
+*.raw

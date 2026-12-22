@@ -1,0 +1,37 @@
+// DiskProbe GUI Windows resources: application icon + version info.
+// The icon (assets/diskprobe.ico) is original artwork created for this
+// project (drawn programmatically: drive platter + probe needle motif).
+// No windows.h include: ICON/VERSIONINFO keywords are rc.exe built-ins,
+// so this compiles with a bare rc.exe and no SDK include paths.
+
+// Icon resource ID 1 is the main application icon: Windows Explorer,
+// shortcuts, and the taskbar use it when diskprobe-gui.exe is launched.
+1 ICON "assets\\diskprobe.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,4,0,0
+ PRODUCTVERSION 0,4,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "DiskProbe contributors"
+            VALUE "FileDescription", "DiskProbe — read-only disk forensic inspection GUI"
+            VALUE "FileVersion", "0.4.0.0"
+            VALUE "InternalName", "diskprobe-gui"
+            VALUE "OriginalFilename", "diskprobe-gui.exe"
+            VALUE "ProductName", "DiskProbe"
+            VALUE "ProductVersion", "0.4.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
