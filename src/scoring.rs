@@ -116,10 +116,40 @@ pub fn score(report: &Report) -> Verdict {
         };
     }
 
+    // "Fresh" is only meaningful when some device or media evidence was
+    // actually collected. With nothing collected the zero score reflects
+    // missing data, not a fresh device, so the verdict stays inconclusive.
+    let evidence_collected = report.smart.is_some()
+        || report.nvme.is_some()
+        || report
+            .media
+            .as_ref()
+            .is_some_and(|m| m.bytes_scanned > 0 || m.is_complete())
+        || report.farm.as_ref().is_some_and(|f| f.available)
+        || report.identity.model.is_some()
+        || report.identity.serial.is_some()
+        || report.identity.capacity_lba.is_some()
+        || report.timeline.allocation_time_estimate.is_some()
+        || report.timeline.host_first_install.is_some();
+    let media_complete = report
+        .media
+        .as_ref()
+        .map(|m| m.is_complete())
+        .unwrap_or(true);
+    if !evidence_collected {
+        reasons.push(
+            "No scored device or media evidence was collected; the score reflects missing data, not a fresh device".into(),
+        );
+    } else if !media_complete {
+        reasons.push(
+            "The media scan is partial: no verdict of \"fresh\" is issued because the unreadable ranges were not assessed".into(),
+        );
+    }
+
     let prior_use_score = score.clamp(0, 100) as u32;
     let label = match prior_use_score {
-        0..=30 => VerdictLabel::Fresh,
-        31..=60 => VerdictLabel::Inconclusive,
+        0..=30 if evidence_collected && media_complete => VerdictLabel::Fresh,
+        0..=60 => VerdictLabel::Inconclusive,
         61..=85 => VerdictLabel::LikelyPreviouslyUsed,
         _ => VerdictLabel::StrongEvidenceOfPriorUse,
     };
@@ -442,6 +472,46 @@ mod tests {
         assert!(a
             .iter()
             .any(|x| x.code == "CAPACITY_MISMATCH_IDENTITY_VS_OS"));
+    }
+
+    #[test]
+    fn verdict_is_inconclusive_when_no_evidence_was_collected() {
+        let r = base_report();
+        let v = score(&r);
+        assert_eq!(v.prior_use_score, 0);
+        assert_eq!(v.label, VerdictLabel::Inconclusive);
+        assert!(v
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("missing data")));
+
+        // With a collected media scan and zero adverse counters, the same
+        // zero score is labelled fresh.
+        let mut r = base_report();
+        r.media = Some(MediaSection {
+            bytes_scanned: 1024,
+            total_bytes: 1024,
+            range_start_bytes: 0,
+            algorithm: "SHA-256".into(),
+            chunk_size_bytes: 1024,
+            sectors_scanned: 2,
+            nonzero_sectors: 0,
+            read_errors: 0,
+            bytes_failed: 0,
+            unreadable_ranges: Vec::new(),
+            status: CollectionStatus::Collected,
+            complete: true,
+            device_sha256: Some("x".into()),
+            read_ranges_sha256: Some("x".into()),
+            duration_ms: 0,
+            started_utc: None,
+            finished_utc: None,
+            residual_signatures: Vec::new(),
+            manifest_path: None,
+        });
+        let v = score(&r);
+        assert_eq!(v.prior_use_score, 0);
+        assert_eq!(v.label, VerdictLabel::Fresh);
     }
 
     #[test]

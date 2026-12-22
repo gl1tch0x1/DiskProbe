@@ -107,11 +107,15 @@ pub struct ScanOptions {
     pub read_retries: u32,
 }
 
-fn effective_retries(opts: &ScanOptions) -> u32 {
+/// Upper bound on extra whole-segment attempts. Without a cap, an extreme
+/// `--retries` value would keep retrying a failing chunk for hours.
+pub const MAX_SCAN_RETRIES: u32 = 16;
+
+pub fn effective_retries(opts: &ScanOptions) -> u32 {
     if opts.read_retries == 0 {
         2
     } else {
-        opts.read_retries
+        opts.read_retries.min(MAX_SCAN_RETRIES)
     }
 }
 
@@ -163,12 +167,7 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 fn verdict_text(label: &model::VerdictLabel) -> &'static str {
-    match label {
-        model::VerdictLabel::Fresh => "fresh",
-        model::VerdictLabel::Inconclusive => "inconclusive",
-        model::VerdictLabel::LikelyPreviouslyUsed => "likely previously used",
-        model::VerdictLabel::StrongEvidenceOfPriorUse => "strong evidence of prior use",
-    }
+    label.label()
 }
 
 fn farm_pages_to_read(directory_sector_count: Option<u16>) -> Option<u16> {

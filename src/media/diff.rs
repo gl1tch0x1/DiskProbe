@@ -3,7 +3,6 @@ use crate::model::UnreadableRange;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
 
 /// Granularity of a manifest entry. 1 MiB keeps a full-disk manifest to a
 /// manageable size (a 1 TB disk yields ~1M entries instead of ~2B).
@@ -156,18 +155,18 @@ pub fn build_manifest_with_progress(
 ) -> std::io::Result<Manifest> {
     let config = MediaScanConfig::default();
     let mut result = scan_one_pass_with_progress(file, capacity_bytes, true, &config, progress);
-    let mut m = result
-        .manifest
-        .take()
-        .expect("one-pass scan with want_manifest=true always yields a manifest");
+    let mut m = result.manifest.take().ok_or_else(|| {
+        std::io::Error::other("one-pass scan with want_manifest=true returned no manifest")
+    })?;
     m.device_serial = serial.to_string();
     Ok(m)
 }
 
 pub fn save_manifest(path: &std::path::Path, m: &Manifest) -> std::io::Result<()> {
-    let mut f = File::create(path)?;
+    // Atomic write: a failed or interrupted save must not leave a truncated
+    // manifest that parses as a smaller (wrongly "complete") device.
     let s = serde_json::to_string_pretty(m)?;
-    f.write_all(s.as_bytes())
+    crate::custody::write_atomic(path, s.as_bytes())
 }
 
 pub fn load_manifest(path: &std::path::Path) -> std::io::Result<Manifest> {

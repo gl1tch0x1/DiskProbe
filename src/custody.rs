@@ -77,17 +77,52 @@ pub fn file_sha256(path: &Path) -> io::Result<String> {
     Ok(hex(&h.finalize()))
 }
 
+/// The conventional sidecar path for a report: `<report>.sha256`.
+pub fn sidecar_path(report_path: &Path) -> PathBuf {
+    let mut os = report_path.as_os_str().to_os_string();
+    os.push(".sha256");
+    PathBuf::from(os)
+}
+
+/// Write a file atomically: the bytes go to a sibling temporary file, are
+/// flushed to disk, and only then renamed over `path`. A crash, full disk
+/// or failed write therefore never leaves a truncated destination that looks
+/// like a valid report, manifest or sidecar.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}-{nanos}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| -> io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Write `<report>.sha256` in `sha256sum` format and return (path, hex).
 pub fn write_sidecar_digest(report_path: &Path) -> io::Result<(PathBuf, String)> {
     let digest = file_sha256(report_path)?;
-    let sidecar = PathBuf::from(format!("{}.sha256", report_path.display()));
+    let sidecar = sidecar_path(report_path);
     let name = report_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "report".into());
-    let mut f = File::create(&sidecar)?;
-    writeln!(f, "{digest}  {name}")?;
-    f.flush()?;
+    write_atomic(&sidecar, format!("{digest}  {name}\n").as_bytes())?;
     Ok((sidecar, digest))
 }
 
@@ -113,6 +148,16 @@ impl AuditLog {
                         v.entries,
                         v.first_problem.unwrap_or_default()
                     ),
+                ));
+            }
+            // Appending to a non-empty file without a trailing newline would
+            // glue the next JSON object onto the last line and corrupt the
+            // log (even a whitespace-only file would corrupt entry 1).
+            let len = std::fs::metadata(path)?.len();
+            if len > 0 && !ends_with_newline(path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "audit log does not end with a newline; refusing to append to it",
                 ));
             }
             return Ok(AuditLog {
@@ -158,6 +203,19 @@ impl AuditLog {
     }
 }
 
+fn ends_with_newline(path: &Path) -> io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(true);
+    }
+    f.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    f.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
+}
+
 /// Recompute the whole chain and report the first inconsistency.
 pub fn verify_chain(path: &Path) -> io::Result<ChainVerification> {
     let file = File::open(path)?;
@@ -179,7 +237,6 @@ pub fn verify_chain(path: &Path) -> io::Result<ChainVerification> {
                 break;
             }
         };
-        entries += 1;
         if entry.seq != expected_seq {
             first_problem = Some(format!(
                 "line {}: sequence {} where {} was expected",
@@ -210,6 +267,7 @@ pub fn verify_chain(path: &Path) -> io::Result<ChainVerification> {
             ));
             break;
         }
+        entries += 1;
         expected_prev = entry.entry_hash.clone();
         expected_seq += 1;
         last_hash = Some(entry.entry_hash);
@@ -233,6 +291,64 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn refuses_to_append_to_a_log_without_a_trailing_newline() {
+        let dir = std::env::temp_dir().join(format!("diskprobe_custody_nl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A whitespace-only file with no newline must not be appended to.
+        let blanks = dir.join("blanks.jsonl");
+        std::fs::write(&blanks, b"   ").unwrap();
+        assert!(AuditLog::open(&blanks).is_err());
+        assert_eq!(std::fs::read(&blanks).unwrap(), b"   ");
+
+        // A valid entry that lacks a trailing newline must not be extended.
+        let path = dir.join("audit.jsonl");
+        {
+            let mut log = AuditLog::open(&path).unwrap();
+            log.append("scan", "device=test1").unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let trimmed = text.trim_end_matches('\n').to_string();
+        std::fs::write(&path, &trimmed).unwrap();
+        assert!(AuditLog::open(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), trimmed);
+
+        // With the newline restored, appending continues the same chain.
+        std::fs::write(&path, format!("{trimmed}\n")).unwrap();
+        {
+            let mut log = AuditLog::open(&path).unwrap();
+            log.append("note", "second").unwrap();
+        }
+        let v = verify_chain(&path).unwrap();
+        assert!(v.valid);
+        assert_eq!(v.entries, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("diskprobe_custody_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+        write_atomic(&path, b"first").unwrap();
+        write_atomic(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["report.json".to_string()]);
+        // Writing into a missing directory fails cleanly.
+        assert!(write_atomic(&dir.join("missing").join("x"), b"x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

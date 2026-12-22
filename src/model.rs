@@ -534,3 +534,25 @@ pub enum VerdictLabel {
     LikelyPreviouslyUsed,
     StrongEvidenceOfPriorUse,
 }
+
+impl VerdictLabel {
+    /// Stable snake_case identifier matching the JSON serialization.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            VerdictLabel::Fresh => "fresh",
+            VerdictLabel::Inconclusive => "inconclusive",
+            VerdictLabel::LikelyPreviouslyUsed => "likely_previously_used",
+            VerdictLabel::StrongEvidenceOfPriorUse => "strong_evidence_of_prior_use",
+        }
+    }
+
+    /// Human-readable label for reports and UI.
+    pub fn label(&self) -> &'static str {
+        match self {
+            VerdictLabel::Fresh => "Fresh",
+            VerdictLabel::Inconclusive => "Inconclusive",
+            VerdictLabel::LikelyPreviouslyUsed => "Likely previously used",
+            VerdictLabel::StrongEvidenceOfPriorUse => "Strong evidence of prior use",
+        }
+    }
+}

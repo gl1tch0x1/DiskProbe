@@ -87,12 +87,17 @@ enum Cmd {
         /// Manifest from a prior scan (supplies the unreadable ranges)
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Re-read unit in bytes (defaults to 512, or the manifest block size if smaller)
+        /// Re-read unit in bytes (defaults to 512, raised to the manifest block
+        /// size up to 4096 when a manifest is supplied; capped at 64 MiB)
         #[arg(long)]
         unit: Option<u64>,
         /// Skip partition-table analysis
         #[arg(long)]
         no_partitions: bool,
+        /// Logical sector size used for partition-table LBAs (a power of two
+        /// from 512 to 65536; use 4096 for 4Kn media)
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
     },
 
     /// Verify a report's digest sidecar and/or audit-log chain
@@ -125,6 +130,86 @@ fn emit_cli(event: ScanEvent) {
     }
 }
 
+/// Resolve a path to a comparable absolute form. Paths that do not exist yet
+/// are resolved through their parent directory so a new output file can still
+/// be compared with the target and with other outputs.
+fn resolve_for_compare(path: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return Some(p);
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = path.file_name()?;
+    std::fs::canonicalize(parent).ok().map(|d| d.join(name))
+}
+
+fn comparison_key(path: &std::path::Path) -> Option<String> {
+    let resolved = resolve_for_compare(path)?;
+    let text = resolved.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        Some(text.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        Some(text)
+    }
+}
+
+/// Refuse output paths that would overwrite the read-only target (or each
+/// other). The target may be a disk image file; a careless `--out` pointing
+/// at it would destroy the very evidence being analysed.
+fn ensure_distinct_outputs(
+    target: &std::path::Path,
+    outputs: &[(&str, PathBuf)],
+) -> error::Result<()> {
+    let target_key = comparison_key(target);
+    let mut seen: Vec<(&str, String)> = Vec::new();
+    for (flag, path) in outputs {
+        let Some(key) = comparison_key(path) else {
+            continue;
+        };
+        if target_key.as_deref() == Some(key.as_str()) {
+            return Err(error::Error::Parse(format!(
+                "{flag} resolves to the same file as the target {}; refusing to overwrite the read-only source",
+                target.display()
+            )));
+        }
+        if let Some((other, _)) = seen.iter().find(|(_, k)| *k == key) {
+            return Err(error::Error::Parse(format!(
+                "{flag} and {other} resolve to the same file ({}); use distinct paths",
+                path.display()
+            )));
+        }
+        seen.push((flag, key));
+    }
+    Ok(())
+}
+
+fn ensure_safe_recovered_dir(target: &std::path::Path, dir: &std::path::Path) -> error::Result<()> {
+    if dir.exists() && !dir.is_dir() {
+        return Err(error::Error::Parse(format!(
+            "--recovered-dir {} exists and is not a directory",
+            dir.display()
+        )));
+    }
+    let dir_key = comparison_key(dir);
+    let target_parent = std::fs::canonicalize(target)
+        .ok()
+        .and_then(|t| t.parent().map(|p| p.to_path_buf()))
+        .and_then(|p| comparison_key(&p));
+    if dir_key.is_some() && dir_key == target_parent {
+        return Err(error::Error::Parse(format!(
+            "--recovered-dir {} is the directory that contains the source {}; choose a different output directory",
+            dir.display(),
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> error::Result<()> {
     match cli.cmd {
         Cmd::List => {
@@ -155,6 +240,30 @@ fn run(cli: Cli) -> error::Result<()> {
             html,
             custody: custody_log,
         } => {
+            if retries > scan::MAX_SCAN_RETRIES {
+                eprintln!(
+                    "warning: --retries {retries} exceeds the cap of {}; using {}",
+                    scan::MAX_SCAN_RETRIES,
+                    scan::MAX_SCAN_RETRIES
+                );
+            }
+            // Write nothing until the scan is done, and never to the source.
+            let mut outputs: Vec<(&str, PathBuf)> = Vec::new();
+            if let Some(p) = out.as_deref() {
+                outputs.push(("--out", p.to_path_buf()));
+                outputs.push(("the --out digest sidecar", custody::sidecar_path(p)));
+            }
+            if let Some(p) = manifest.as_deref() {
+                outputs.push(("--manifest", p.to_path_buf()));
+            }
+            if let Some(p) = html.as_deref() {
+                outputs.push(("--html", p.to_path_buf()));
+            }
+            if let Some(p) = custody_log.as_deref() {
+                outputs.push(("--custody", p.to_path_buf()));
+            }
+            ensure_distinct_outputs(&path, &outputs)?;
+
             let opts = ScanOptions {
                 manifest_path: manifest,
                 no_media,
@@ -168,7 +277,7 @@ fn run(cli: Cli) -> error::Result<()> {
             let mut written_report: Option<PathBuf> = None;
 
             if let Some(p) = out {
-                std::fs::write(&p, &json_text)?;
+                custody::write_atomic(&p, json_text.as_bytes())?;
                 eprintln!("report written to {}", p.display());
                 let (sidecar, digest) = custody::write_sidecar_digest(&p)?;
                 eprintln!("report SHA-256 {digest} (sidecar {})", sidecar.display());
@@ -179,7 +288,7 @@ fn run(cli: Cli) -> error::Result<()> {
 
             if let Some(hp) = html {
                 let doc = report_html::render_report_html(&r);
-                std::fs::write(&hp, doc.as_bytes())?;
+                custody::write_atomic(&hp, doc.as_bytes())?;
                 eprintln!("HTML report written to {}", hp.display());
             }
 
@@ -224,9 +333,69 @@ fn run(cli: Cli) -> error::Result<()> {
             manifest,
             unit,
             no_partitions,
+            sector_size,
         } => {
+            if recover_passes > 0 && manifest.is_none() {
+                return Err(error::Error::Parse(
+                    "--recover-passes requires --manifest (the manifest of a prior scan supplies the unreadable ranges)"
+                        .into(),
+                ));
+            }
+            if recovered_dir.is_some() && !do_carve {
+                return Err(error::Error::Parse(
+                    "--recovered-dir requires --carve".into(),
+                ));
+            }
+            if !(512..=65536).contains(&sector_size) || !sector_size.is_power_of_two() {
+                return Err(error::Error::Parse(format!(
+                    "--sector-size must be a power of two between 512 and 65536 (got {sector_size})"
+                )));
+            }
+            if let Some(u) = unit {
+                if u == 0 || u > diskprobe::media::recover::MAX_UNIT_BYTES {
+                    return Err(error::Error::Parse(format!(
+                        "--unit must be between 1 and {} bytes (got {u})",
+                        diskprobe::media::recover::MAX_UNIT_BYTES
+                    )));
+                }
+            }
+            if max_carve_items == 0 {
+                return Err(error::Error::Parse(
+                    "--max-carve-items must be at least 1".into(),
+                ));
+            }
+            if entropy && samples == 0 {
+                return Err(error::Error::Parse(
+                    "--samples must be at least 1 when --entropy is set".into(),
+                ));
+            }
+            if entropy && sample_mib == 0 {
+                return Err(error::Error::Parse(
+                    "--sample-mib must be at least 1 when --entropy is set".into(),
+                ));
+            }
+            if let Some(len) = length {
+                if start.checked_add(len).is_none() {
+                    return Err(error::Error::Parse(
+                        "--start + --length overflows a 64-bit byte offset".into(),
+                    ));
+                }
+            }
+            let mut outputs: Vec<(&str, PathBuf)> = Vec::new();
+            if let Some(p) = out.as_deref() {
+                outputs.push(("--out", p.to_path_buf()));
+                outputs.push(("the --out digest sidecar", custody::sidecar_path(p)));
+            }
+            if let Some(p) = html.as_deref() {
+                outputs.push(("--html", p.to_path_buf()));
+            }
+            ensure_distinct_outputs(&path, &outputs)?;
+            if let Some(dir) = recovered_dir.as_deref() {
+                ensure_safe_recovered_dir(&path, dir)?;
+            }
             let mut ranges: Vec<ByteRange> = Vec::new();
             let mut unit_default = 512u64;
+            let mut passes = recover_passes;
             if let Some(mp) = manifest.as_ref() {
                 let m = media::diff::load_manifest(mp)?;
                 ranges = m
@@ -245,29 +414,39 @@ fn run(cli: Cli) -> error::Result<()> {
                 // Re-read at the manifest's block granularity when it is
                 // coarser than the 512-byte default.
                 unit_default = unit_default.max(m.block_size.min(4096));
+                if ranges.is_empty() && passes > 0 {
+                    eprintln!(
+                        "manifest records no unreadable ranges; nothing to re-read (skipping recovery)"
+                    );
+                    passes = 0;
+                }
             }
+            let sample_bytes = sample_mib
+                .max(1)
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| error::Error::Parse("--sample-mib is too large".into()))?;
             let carve_options = carve::CarveOptions {
                 write_dir: recovered_dir,
-                max_items: max_carve_items.max(1),
+                max_items: max_carve_items,
                 ..carve::CarveOptions::default()
             };
             let opts = deep::DeepOptions {
                 partitions: !no_partitions,
-                entropy_samples: if entropy { samples.max(1) } else { 0 },
-                sample_bytes: sample_mib.max(1) * 1024 * 1024,
+                entropy_samples: if entropy { samples } else { 0 },
+                sample_bytes,
                 carve: do_carve,
                 carve_start: start,
                 carve_end: length.map(|l| start.saturating_add(l)),
                 carve_options,
-                recovery_passes: recover_passes,
+                recovery_passes: passes,
                 recovery_unit: unit.unwrap_or(unit_default),
                 recovery_ranges: ranges,
-                sector_size_hint: 512,
+                sector_size_hint: sector_size,
             };
             let result = deep::analyze_path(&path, &opts)?;
             let json_text = serde_json::to_string_pretty(&result)?;
             if let Some(p) = out {
-                std::fs::write(&p, &json_text)?;
+                custody::write_atomic(&p, json_text.as_bytes())?;
                 eprintln!("deep analysis written to {}", p.display());
                 let (sidecar, digest) = custody::write_sidecar_digest(&p)?;
                 eprintln!("analysis SHA-256 {digest} (sidecar {})", sidecar.display());
@@ -276,7 +455,7 @@ fn run(cli: Cli) -> error::Result<()> {
             }
             if let Some(hp) = html {
                 let doc = report_html::render_deep_html(&result);
-                std::fs::write(&hp, doc.as_bytes())?;
+                custody::write_atomic(&hp, doc.as_bytes())?;
                 eprintln!("HTML report written to {}", hp.display());
             }
             Ok(())
@@ -294,10 +473,15 @@ fn run(cli: Cli) -> error::Result<()> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let schema_ok = schema.starts_with("diskprobe/");
+            // Only schemas this build understands count as recognized; an
+            // arbitrary "diskprobe/" prefix is not enough.
+            let schema_ok = matches!(
+                schema.as_str(),
+                "diskprobe/v0.3" | "diskprobe/v0.4" | "diskprobe/deep-v1"
+            );
 
             let sidecar = digest.or_else(|| {
-                let default = PathBuf::from(format!("{}.sha256", report_path.display()));
+                let default = custody::sidecar_path(&report_path);
                 default.exists().then_some(default)
             });
             let mut digest_ok: Option<bool> = None;

@@ -212,21 +212,6 @@ pub fn list_devices() -> Result<Vec<DeviceEntry>> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod windows_bus_type_tests {
-    use super::windows_bus_type;
-
-    #[test]
-    fn windows_storage_bus_types_map_to_the_correct_bus() {
-        assert_eq!(windows_bus_type(8), Some(("RAID", "ata")));
-        assert_eq!(windows_bus_type(10), Some(("SAS", "ata")));
-        assert_eq!(windows_bus_type(13), Some(("MMC", "ata")));
-        assert_eq!(windows_bus_type(17), Some(("NVMe", "nvme")));
-        assert_eq!(windows_bus_type(19), Some(("UFS", "ata")));
-        assert_eq!(windows_bus_type(20), None);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // macOS
 // ---------------------------------------------------------------------------
@@ -407,4 +392,19 @@ pub fn file_size(file: &File, path: &Path) -> Option<u64> {
         .ok()
         .map(|m| m.len())
         .filter(|&n| n > 0)
+}
+
+#[cfg(test)]
+mod windows_bus_type_tests {
+    use super::windows_bus_type;
+
+    #[test]
+    fn windows_storage_bus_types_map_to_the_correct_bus() {
+        assert_eq!(windows_bus_type(8), Some(("RAID", "ata")));
+        assert_eq!(windows_bus_type(10), Some(("SAS", "ata")));
+        assert_eq!(windows_bus_type(13), Some(("MMC", "ata")));
+        assert_eq!(windows_bus_type(17), Some(("NVMe", "nvme")));
+        assert_eq!(windows_bus_type(19), Some(("UFS", "ata")));
+        assert_eq!(windows_bus_type(20), None);
+    }
 }

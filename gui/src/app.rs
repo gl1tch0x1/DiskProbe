@@ -24,8 +24,10 @@ enum MainTab {
 }
 
 enum ScanMessage {
-    Event(ScanEvent),
-    Finished(Result<(Report, String), String>),
+    // Boxed: ScanEvent and a full Report are large, and the channel only
+    // carries short-lived worker messages.
+    Event(Box<ScanEvent>),
+    Finished(Box<Result<(Report, String), String>>),
 }
 
 struct LogLine {
@@ -304,7 +306,7 @@ impl DiskprobeApp {
             .spawn(move || {
                 let tx_events = tx.clone();
                 let result = scan::scan_device_with_progress(&path, &opts, |ev| {
-                    let _ = tx_events.send(ScanMessage::Event(ev));
+                    let _ = tx_events.send(ScanMessage::Event(Box::new(ev)));
                 })
                 .map_err(|e| e.to_string())
                 .and_then(|report| {
@@ -312,7 +314,7 @@ impl DiskprobeApp {
                         .map(|json| (report, json))
                         .map_err(|e| e.to_string())
                 });
-                let _ = tx.send(ScanMessage::Finished(result));
+                let _ = tx.send(ScanMessage::Finished(Box::new(result)));
             });
         match spawned {
             Ok(_handle) => {
@@ -350,20 +352,22 @@ impl DiskprobeApp {
         let mut got_finished = false;
         for msg in messages {
             match msg {
-                ScanMessage::Event(ScanEvent::Progress(p)) => {
-                    self.progress.overall = p.overall;
-                    self.progress.stage = Some(p.stage);
-                    self.progress.detail = p.detail;
-                    self.progress.current = p.current;
-                    self.progress.total = p.total;
-                    self.progress.unit = p.unit;
-                }
-                ScanMessage::Event(ScanEvent::Log(l)) => {
-                    self.push_log(l.level, Some(l.stage), l.message);
-                }
+                ScanMessage::Event(ev) => match *ev {
+                    ScanEvent::Progress(p) => {
+                        self.progress.overall = p.overall;
+                        self.progress.stage = Some(p.stage);
+                        self.progress.detail = p.detail;
+                        self.progress.current = p.current;
+                        self.progress.total = p.total;
+                        self.progress.unit = p.unit;
+                    }
+                    ScanEvent::Log(l) => {
+                        self.push_log(l.level, Some(l.stage), l.message);
+                    }
+                },
                 ScanMessage::Finished(res) => {
                     got_finished = true;
-                    self.finish_scan(res);
+                    self.finish_scan(*res);
                 }
             }
         }
@@ -1181,12 +1185,10 @@ impl DiskprobeApp {
                     );
                     let name = selected
                         .and_then(|device| device.model.as_deref())
-                        .unwrap_or_else(|| {
-                            if path.is_empty() {
-                                "No device selected"
-                            } else {
-                                path
-                            }
+                        .unwrap_or(if path.is_empty() {
+                            "No device selected"
+                        } else {
+                            path
                         });
                     ui.heading(name);
                     if !path.is_empty() {

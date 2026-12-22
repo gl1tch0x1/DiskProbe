@@ -8,7 +8,7 @@
 // shortcuts, and the taskbar use it when diskprobe-gui.exe is launched.
 1 ICON "assets\\diskprobe.ico"
 
-VS_VERSION_INFO VERSIONINFO
+1 VERSIONINFO
  FILEVERSION 0,4,0,0
  PRODUCTVERSION 0,4,0,0
  FILEFLAGSMASK 0x3fL
@@ -22,7 +22,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "DiskProbe contributors"
-            VALUE "FileDescription", "DiskProbe — read-only disk forensic inspection GUI"
+            VALUE "FileDescription", "DiskProbe - read-only disk forensic inspection GUI"
             VALUE "FileVersion", "0.4.0.0"
             VALUE "InternalName", "diskprobe-gui"
             VALUE "OriginalFilename", "diskprobe-gui.exe"

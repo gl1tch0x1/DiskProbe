@@ -54,6 +54,14 @@ fn opt_num<T: std::fmt::Display>(v: Option<T>) -> String {
     }
 }
 
+fn tri_state(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "valid",
+        Some(false) => "invalid",
+        None => "not found / not determined",
+    }
+}
+
 fn sev_class(s: &Severity) -> &'static str {
     match s {
         Severity::High => "high",
@@ -95,8 +103,9 @@ fn render_partitions(p: &crate::partitions::PartitionSection, h: &mut String) {
         p.protective_mbr
     ));
     h.push_str(&format!(
-        "<tr><th>Primary / backup GPT valid</th><td>{:?} / {:?}</td></tr>",
-        p.primary_table_valid, p.backup_table_valid
+        "<tr><th>Primary / backup GPT</th><td>{} / {}</td></tr>",
+        tri_state(p.primary_table_valid),
+        tri_state(p.backup_table_valid)
     ));
     h.push_str(&format!(
         "<tr><th>Disk GUID</th><td><code>{}</code></td></tr>",
@@ -141,11 +150,18 @@ fn render_partitions(p: &crate::partitions::PartitionSection, h: &mut String) {
     if !p.issues.is_empty() {
         h.push_str("<h3>Table issues</h3><ul>");
         for i in &p.issues {
+            // Partition issue severities are free-form ("high", "medium",
+            // "warning"); map known ones onto the stylesheet classes.
+            let class = match i.severity.as_str() {
+                "high" | "critical" => "high",
+                "medium" => "medium",
+                "low" => "low",
+                _ => "info",
+            };
             h.push_str(&format!(
-                "<li><span class=\"{}\">{}</span> <code>{}</code>: {}</li>",
+                "<li><span class=\"{class}\">[{}]</span> <code>{}</code>: {}</li>",
                 escape_html(&i.severity),
                 escape_html(&i.code),
-                escape_html(&i.severity),
                 escape_html(&i.detail)
             ));
         }
@@ -177,8 +193,9 @@ pub fn render_report_html(report: &Report) -> String {
         report.verdict.prior_use_score
     ));
     h.push_str(&format!(
-        "<tr><th>Label</th><td><code>{:?}</code></td></tr>",
-        report.verdict.label
+        "<tr><th>Label</th><td><code>{}</code> ({})</td></tr>",
+        escape_html(report.verdict.label.tag()),
+        escape_html(report.verdict.label.label())
     ));
     h.push_str(&format!(
         "<tr><th>Reasons</th><td>{}</td></tr>",

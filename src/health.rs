@@ -212,8 +212,21 @@ pub fn assess(report: &Report) -> SectorHealthSection {
         }
     }
 
-    let has_any_source = smart.is_some() || media.is_some() || nvme.is_some();
-    let grade = if !has_any_source {
+    // A section can be present yet carry no usable counters (for example an
+    // NVMe section without `percentage_used`, or a bridge-masked SMART
+    // section with no attributes). Absence of observations in that situation
+    // is missing data, so it must not be graded Healthy.
+    let has_evidence = reallocated.is_some()
+        || pending.is_some()
+        || uncorrectable.is_some()
+        || reported_uncorrectable.is_some()
+        || command_timeouts.is_some()
+        || crc_errors.is_some()
+        || wear.is_some()
+        || temperature.is_some()
+        || smart.is_some_and(|s| !s.attributes.is_empty())
+        || media.is_some_and(|m| m.bytes_scanned > 0 || m.bytes_failed > 0);
+    let grade = if !has_evidence {
         HealthGrade::Unknown
     } else {
         match score {
@@ -230,6 +243,12 @@ pub fn assess(report: &Report) -> SectorHealthSection {
         "Counters can be reset by firmware or factory service; zero counters do not prove a drive is new or undamaged.".to_string(),
         "A single snapshot cannot show a trend. Compare this section with a later report to see whether counters are increasing.".to_string(),
     ];
+    if !has_evidence {
+        limitations.push(
+            "No health-relevant counter or media-read result was available; the grade is Unknown rather than Healthy."
+                .to_string(),
+        );
+    }
     if smart.is_none() {
         limitations.push(
             "No SMART section was collected, so media-scan results are the only health evidence."
@@ -429,6 +448,17 @@ mod tests {
     fn unknown_without_any_source() {
         let h = assess(&base_report());
         assert_eq!(h.grade, HealthGrade::Unknown);
+    }
+
+    #[test]
+    fn empty_sections_are_unknown_not_healthy() {
+        let mut r = base_report();
+        // SMART present but the bridge returned no attributes, and no media
+        // scan was run: nothing was observed, so the grade cannot be Healthy.
+        r.smart = Some(smart_with(&[]));
+        let h = assess(&r);
+        assert_eq!(h.grade, HealthGrade::Unknown);
+        assert!(h.limitations.iter().any(|l| l.contains("Unknown")));
     }
 
     #[test]

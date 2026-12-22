@@ -25,7 +25,10 @@ impl PositionalRead for File {
 /// already hold a buffer (never a substitute for reading a real device).
 impl PositionalRead for [u8] {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        let start = offset as usize;
+        // try_from avoids silently wrapping a huge offset on 32-bit targets.
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
         if start >= self.len() {
             return Ok(0);
         }

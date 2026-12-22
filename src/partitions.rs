@@ -306,17 +306,20 @@ fn parse_gpt_entries(
         let unique = guid_to_string(&e[16..32]);
         let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
         let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
-        if last < first {
+        // An inverted range is malformed and skipped. A span that covers the
+        // whole 64-bit LBA space saturates instead of wrapping/panicking.
+        let Some(span) = last.checked_sub(first) else {
             continue;
-        }
+        };
+        let sector_count = span.saturating_add(1);
         out.push(PartitionEntry {
             index: i as u32,
             source: source.to_string(),
             type_id: type_guid.clone(),
             type_name: gpt_type_name(&type_guid).to_string(),
             start_lba: first,
-            sector_count: last - first + 1,
-            size_bytes: (last - first + 1).saturating_mul(sector_size),
+            sector_count,
+            size_bytes: sector_count.saturating_mul(sector_size),
             bootable: false,
             gpt_name: {
                 let n = utf16_name(&e[56..128]);
@@ -499,7 +502,7 @@ fn scan_for_candidates<R: PositionalRead + ?Sized>(
                 issues.push(PartitionIssue {
                     code: "SIGNATURE_SCAN_READ_ERROR".into(),
                     detail: format!("window at offset {off} unreadable: {e}"),
-                    severity: "warning".into(),
+                    severity: "medium".into(),
                 });
                 match base_lba.checked_add(sectors_per_window as u64) {
                     Some(next) => base_lba = next,
@@ -522,7 +525,7 @@ fn scan_for_candidates<R: PositionalRead + ?Sized>(
                 }
                 let covered = known
                     .iter()
-                    .any(|p| lba >= p.start_lba && lba < p.start_lba + p.sector_count.max(1));
+                    .any(|p| lba >= p.start_lba && lba - p.start_lba < p.sector_count.max(1));
                 if covered {
                     continue;
                 }
@@ -704,6 +707,7 @@ pub fn analyze<R: PositionalRead + ?Sized>(
         }
     };
     let mut gpt_parsed = false;
+    let mut gpt_geometry_flagged = false;
     if let Some(buf) = primary.as_deref() {
         if let Some(h) = parse_gpt_header(buf) {
             tables_read.push("LBA 1 (GPT primary header)".into());
@@ -760,6 +764,16 @@ pub fn analyze<R: PositionalRead + ?Sized>(
                         severity: "high".into(),
                     });
                 }
+            } else {
+                gpt_geometry_flagged = true;
+                issues.push(PartitionIssue {
+                    code: "GPT_ENTRY_GEOMETRY_IMPLAUSIBLE".into(),
+                    detail: format!(
+                        "GPT header declares {} entries of {} bytes each; expected 1..=1024 entries of 128..=4096 bytes. Entries were not parsed.",
+                        h.num_entries, h.entry_size
+                    ),
+                    severity: "medium".into(),
+                });
             }
         }
     }
@@ -798,9 +812,7 @@ pub fn analyze<R: PositionalRead + ?Sized>(
                             if crc32(&arr) == h.entries_crc32 {
                                 scheme = Some("gpt".into());
                                 disk_guid = Some(h.disk_guid.clone());
-                                entries =
-                                    parse_gpt_entries(&arr, &h, "GPT backup", sector_size);
-                                gpt_parsed = true;
+                                entries = parse_gpt_entries(&arr, &h, "GPT backup", sector_size);
                                 issues.push(PartitionIssue {
                                     code: "GPT_PRIMARY_DAMAGED_BACKUP_USED".into(),
                                     detail: "Primary GPT was damaged; entries were taken from the verified backup table".into(),
@@ -808,6 +820,15 @@ pub fn analyze<R: PositionalRead + ?Sized>(
                                 });
                             }
                         }
+                    } else if !gpt_geometry_flagged {
+                        issues.push(PartitionIssue {
+                            code: "GPT_ENTRY_GEOMETRY_IMPLAUSIBLE".into(),
+                            detail: format!(
+                                "Backup GPT header declares {} entries of {} bytes each; expected 1..=1024 entries of 128..=4096 bytes. Entries were not parsed.",
+                                h.num_entries, h.entry_size
+                            ),
+                            severity: "medium".into(),
+                        });
                     }
                 }
             }
@@ -844,11 +865,24 @@ pub fn analyze<R: PositionalRead + ?Sized>(
         });
     }
     spans.sort_unstable();
-    let overlaps = spans.windows(2).filter(|w| w[1].0 < w[0].1).count();
+    // Sweep line: count entries that start before the furthest end seen so
+    // far. This counts every overlapping entry once, including several
+    // entries nested inside one large partition.
+    let mut overlaps = 0u64;
+    let mut max_end = 0u64;
+    for &(start, end) in &spans {
+        if start < max_end {
+            overlaps += 1;
+        }
+        max_end = max_end.max(end);
+    }
     if overlaps > 0 {
         issues.push(PartitionIssue {
             code: "PARTITION_ENTRIES_OVERLAP".into(),
-            detail: format!("{overlaps} pair(s) of table entries overlap"),
+            detail: format!(
+                "{overlaps} table entr{} overlap an earlier partition",
+                if overlaps == 1 { "y" } else { "ies" }
+            ),
             severity: "medium".into(),
         });
     }
@@ -1002,7 +1036,10 @@ mod tests {
         img[ext + 24..ext + 28].fill(0);
         let r = SliceReader(&img);
         let s = analyze(&r, img.len() as u64, &PartitionOptions::default()).unwrap();
-        assert!(!s.recovered_candidates.iter().any(|c| c.type_name == "ext2/3/4"));
+        assert!(!s
+            .recovered_candidates
+            .iter()
+            .any(|c| c.type_name == "ext2/3/4"));
     }
 
     #[test]
@@ -1017,9 +1054,42 @@ mod tests {
         h[16..20].copy_from_slice(&crc.to_le_bytes());
         let r = SliceReader(&img);
         let s = analyze(&r, img.len() as u64, &PartitionOptions::default()).unwrap();
-        // Falls back to the valid backup table instead of crashing.
+        // Falls back to the valid backup table instead of crashing, and the
+        // implausible geometry is reported instead of being silently ignored.
         assert_eq!(s.scheme.as_deref(), Some("gpt"));
         assert_eq!(s.entries.len(), 1);
+        assert!(s
+            .issues
+            .iter()
+            .any(|i| i.code == "GPT_ENTRY_GEOMETRY_IMPLAUSIBLE"));
+    }
+
+    #[test]
+    fn gpt_entry_covering_the_whole_lba_space_does_not_overflow() {
+        let mut img = build_disk();
+        // Entry 0 now starts at LBA 0 and ends at u64::MAX. Recompute both
+        // entry-array CRCs and both header CRCs.
+        let e = 1024usize;
+        img[e + 32..e + 40].copy_from_slice(&0u64.to_le_bytes());
+        img[e + 40..e + 48].copy_from_slice(&u64::MAX.to_le_bytes());
+        let entries_crc = crc32(&img[1024..1024 + 128 * 128]);
+        let sectors = (img.len() / 512) as u64;
+        put_gpt_header(&mut img, 1, sectors - 1, 2, entries_crc);
+        let backup_off = ((sectors - 33) * 512) as usize;
+        let primary_arr = img[1024..1024 + 128 * 128].to_vec();
+        img[backup_off..backup_off + primary_arr.len()].copy_from_slice(&primary_arr);
+        put_gpt_header(&mut img, sectors - 1, 1, sectors - 33, entries_crc);
+
+        let r = SliceReader(&img);
+        let s = analyze(&r, img.len() as u64, &PartitionOptions::default()).unwrap();
+        assert_eq!(s.scheme.as_deref(), Some("gpt"));
+        assert_eq!(s.entries.len(), 1);
+        assert_eq!(s.entries[0].start_lba, 0);
+        assert_eq!(s.entries[0].sector_count, u64::MAX);
+        assert!(s
+            .issues
+            .iter()
+            .any(|i| i.code == "PARTITION_BEYOND_DEVICE_END"));
     }
 
     #[test]

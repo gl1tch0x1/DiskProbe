@@ -118,8 +118,8 @@ mod imp {
 
         // Header: PropertyId + QueryType. `AdditionalParameters` is where the
         // protocol-specific data begins (smartmontools overlays the PSD there).
-        buf[0..4].copy_from_slice(&(property_id as i32).to_le_bytes());
-        buf[4..8].copy_from_slice(&(PropertyStandardQuery as i32).to_le_bytes());
+        buf[0..4].copy_from_slice(&property_id.to_le_bytes());
+        buf[4..8].copy_from_slice(&PropertyStandardQuery.to_le_bytes());
 
         // Protocol-specific data.
         let psd = STORAGE_PROTOCOL_SPECIFIC_DATA {
@@ -165,9 +165,12 @@ mod imp {
         }
 
         let out = &buf[..];
-        if out.len() < DATA_OFFSET {
+        // A driver that reports fewer bytes than requested may have filled
+        // only a prefix; the zero-initialized tail is not device data.
+        if out.len() < DATA_OFFSET || (returned as usize) < DATA_OFFSET + payload_len {
             return Err(Error::Nvme(format!(
-                "{what}: short reply ({returned} bytes)"
+                "{what}: short reply ({returned} of {} bytes)",
+                DATA_OFFSET + payload_len
             )));
         }
         // Sanity-check the echoed protocol type; a driver that does not

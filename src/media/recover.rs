@@ -32,6 +32,13 @@ impl ByteRange {
     }
 }
 
+/// Hard caps applied to library-supplied recovery options so an extreme
+/// argument cannot trigger an unbounded loop or allocation. When a cap is
+/// hit, the report records it under `limitations`.
+pub const MAX_RECOVERY_PASSES: u32 = 64;
+pub const MAX_RETRIES_PER_UNIT: u32 = 16;
+pub const MAX_UNIT_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct RecoveryOptions {
     /// Number of re-read passes. Pass 0 forward, pass 1 reverse, pass 2+
@@ -164,8 +171,34 @@ pub fn recover_reader<R: PositionalRead + ?Sized>(
     let mut passes = Vec::new();
     let mut recovered_total = 0u64;
 
-    let base_unit = opts.unit.max(1);
-    for pass_idx in 0..opts.passes {
+    let mut limitations = vec![
+        "Re-read strategies are sequential forward, reverse, and a deterministic pseudo-random sector order; DiskProbe cannot change device-level read timeouts or PIO/DMA modes through the portable read interface.".into(),
+        "A sector that fails every pass may still be recoverable with firmware/vendor tools; this report only reflects attempts made here.".into(),
+        "Recovered ranges are verified only by a successful read; no independent data-integrity check is possible for bytes that had no previous good copy.".into(),
+    ];
+    if opts.unit == 0 || opts.unit > MAX_UNIT_BYTES {
+        limitations.push(format!(
+            "Requested read unit {} bytes is outside 1..={MAX_UNIT_BYTES}; it was clamped.",
+            opts.unit
+        ));
+    }
+    let base_unit = opts.unit.clamp(1, MAX_UNIT_BYTES);
+    if opts.passes > MAX_RECOVERY_PASSES {
+        limitations.push(format!(
+            "Requested {} passes exceeds the cap of {MAX_RECOVERY_PASSES}; only {MAX_RECOVERY_PASSES} passes were run.",
+            opts.passes
+        ));
+    }
+    let retries = opts.max_retries_per_unit.min(MAX_RETRIES_PER_UNIT);
+    if opts.max_retries_per_unit > MAX_RETRIES_PER_UNIT {
+        limitations.push(format!(
+            "Requested {} retries per unit exceeds the cap of {MAX_RETRIES_PER_UNIT}; {retries} were used.",
+            opts.max_retries_per_unit
+        ));
+    }
+    let passes_requested = opts.passes.min(MAX_RECOVERY_PASSES);
+
+    for pass_idx in 0..passes_requested {
         // Pass strategies: 0 forward, 1 reverse, 2 pseudo-random, 3 forward
         // with a smaller unit, 4 reverse with a smaller unit, 5 random with
         // a smaller unit, ...
@@ -176,7 +209,9 @@ pub fn recover_reader<R: PositionalRead + ?Sized>(
             p => (
                 ((p - 3) % 3) as u8,
                 if base_unit > 512 {
-                    (base_unit >> ((p - 2).min(6))).max(512)
+                    // Halve from the base size, never below 512 or above
+                    // the configured unit.
+                    (base_unit >> ((p - 2).min(6))).max(512).min(base_unit)
                 } else {
                     base_unit
                 },
@@ -189,7 +224,7 @@ pub fn recover_reader<R: PositionalRead + ?Sized>(
         };
         let strategy_label = format!(
             "{} sector order, {}-byte unit, {} retries/unit",
-            strategy, unit, opts.max_retries_per_unit
+            strategy, unit, retries
         );
 
         let mut units_attempted = 0u64;
@@ -228,11 +263,14 @@ pub fn recover_reader<R: PositionalRead + ?Sized>(
                     1 => n_units - 1 - i,
                     _ => ((i as u128 * stride as u128 + offset_c as u128) % n_units as u128) as u64,
                 };
-                let s = range.start + idx * unit_len;
-                let e = (s + unit_len).min(range.end);
+                let s = range
+                    .start
+                    .saturating_add(idx.saturating_mul(unit_len))
+                    .min(range.end);
+                let e = s.saturating_add(unit_len).min(range.end);
                 let ulen = (e - s) as usize;
                 units_attempted += 1;
-                if try_read_unit(reader, s, ulen, opts.max_retries_per_unit) {
+                if try_read_unit(reader, s, ulen, retries) {
                     units_recovered += 1;
                     recovered_this.push(ByteRange { start: s, end: e });
                 } else {
@@ -271,11 +309,7 @@ pub fn recover_reader<R: PositionalRead + ?Sized>(
         remaining_bytes,
         remaining_ranges: remaining,
         note: "Recovered bytes were read successfully in a later pass and are reported separately; they were not folded into the original one-pass digest. Re-run a media scan to obtain an updated whole-device digest.".into(),
-        limitations: vec![
-            "Re-read strategies are sequential forward, reverse, and a deterministic pseudo-random sector order; DiskProbe cannot change device-level read timeouts or PIO/DMA modes through the portable read interface.".into(),
-            "A sector that fails every pass may still be recoverable with firmware/vendor tools; this report only reflects attempts made here.".into(),
-            "Recovered ranges are verified only by a successful read; no independent data-integrity check is possible for bytes that had no previous good copy.".into(),
-        ],
+        limitations,
     }
 }
 
@@ -374,6 +408,33 @@ mod tests {
         );
         // The original ranges are never modified.
         assert_eq!(initial[0].end, 4096);
+    }
+
+    #[test]
+    fn extreme_options_are_capped_and_disclosed() {
+        let reader = FlakyReader {
+            len: 1024,
+            fail_first: 0,
+            always_fail_from: Some(0), // every read fails
+            seen: RefCell::new(HashMap::new()),
+        };
+        let initial = [ByteRange {
+            start: 0,
+            end: 1024,
+        }];
+        let opts = RecoveryOptions {
+            passes: u32::MAX,
+            unit: u64::MAX,
+            max_retries_per_unit: u32::MAX,
+        };
+        let r = recover_reader(&reader, 1024, &initial, &opts);
+        assert_eq!(r.passes.len() as u32, MAX_RECOVERY_PASSES);
+        assert!(r.limitations.iter().any(|l| l.contains("passes")));
+        assert!(r.limitations.iter().any(|l| l.contains("read unit")));
+        assert!(r.limitations.iter().any(|l| l.contains("retries")));
+        assert!(r.passes.iter().all(|p| p.unit_bytes <= MAX_UNIT_BYTES));
+        assert_eq!(r.remaining_bytes, 1024);
+        assert_eq!(r.recovered_bytes, 0);
     }
 
     #[test]

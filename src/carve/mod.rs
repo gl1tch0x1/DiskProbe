@@ -129,18 +129,23 @@ fn find_footer<R: PositionalRead + ?Sized>(
     let overlap = needle.len().saturating_sub(1) as u64;
     let mut pos = start;
     while pos < end_limit {
-        let want = (end_limit - pos).min(WINDOW + overlap) as usize;
+        // Never read past `end_limit`: a match that would end beyond the
+        // configured limit is not within the permitted extent.
+        let remaining = end_limit - pos;
+        let want = remaining.min(WINDOW.saturating_add(overlap)) as usize;
         let buf = read_up_to(reader, pos, want);
         if buf.len() < needle.len() {
             return None;
         }
         if let Some(i) = buf.windows(needle.len()).position(|w| w == needle) {
-            return Some(pos + i as u64);
+            let found = pos.checked_add(i as u64)?;
+            let found_end = found.checked_add(needle.len() as u64)?;
+            return (found_end <= end_limit).then_some(found);
         }
         if (buf.len() as u64) < want as u64 {
             return None;
         }
-        pos += WINDOW;
+        pos = pos.saturating_add(WINDOW);
     }
     None
 }
@@ -152,8 +157,8 @@ fn read_size<R: PositionalRead + ?Sized>(
 ) -> Option<u64> {
     let (at, add) = match kind {
         SizeFieldKind::None => return None,
-        SizeFieldKind::BmpSize => (offset + 2, 0u64),
-        SizeFieldKind::RiffSize => (offset + 4, 8u64),
+        SizeFieldKind::BmpSize => (offset.checked_add(2)?, 0u64),
+        SizeFieldKind::RiffSize => (offset.checked_add(4)?, 8u64),
     };
     let b = read_small(reader, at, 4)?;
     let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
@@ -180,32 +185,50 @@ fn extract<R: PositionalRead + ?Sized>(
         })
         .collect();
     let path = dir.join(format!("{safe}.{ext}"));
-    let mut file = File::create(&path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut off = start;
-    while off < end {
-        let want = ((end - off) as usize).min(buf.len());
-        let mut done = 0usize;
-        while done < want {
-            match reader.read_at(&mut buf[done..want], off + done as u64) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!("source ended at offset {}", off + done as u64),
-                    ))
+    // Write to a temporary file and rename on success: a failed extraction
+    // (unreadable source byte, disk full) must never leave a truncated file
+    // that looks like a recovered artifact.
+    let tmp_path = dir.join(format!(".{safe}.{ext}.partial"));
+    let _ = fs::remove_file(&tmp_path);
+    let result = (|| -> io::Result<(PathBuf, String)> {
+        let mut file = File::create(&tmp_path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut off = start;
+        while off < end {
+            let want = ((end - off) as usize).min(buf.len());
+            let mut done = 0usize;
+            while done < want {
+                match reader.read_at(&mut buf[done..want], off + done as u64) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("source ended at offset {}", off + done as u64),
+                        ))
+                    }
+                    Ok(n) => done += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
                 }
-                Ok(n) => done += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
             }
+            file.write_all(&buf[..want])?;
+            hasher.update(&buf[..want]);
+            off += want as u64;
         }
-        file.write_all(&buf[..want])?;
-        hasher.update(&buf[..want]);
-        off += want as u64;
+        file.flush()?;
+        drop(file);
+        // On Windows a rename fails if the destination exists; offsets are
+        // unique per candidate, so replacing a stale file is intended.
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        fs::rename(&tmp_path, &path)?;
+        Ok((path.clone(), format!("{:x}", hasher.finalize())))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    file.flush()?;
-    Ok((path, format!("{:x}", hasher.finalize())))
+    result
 }
 
 fn resolve<R: PositionalRead + ?Sized>(
@@ -242,13 +265,9 @@ fn resolve<R: PositionalRead + ?Sized>(
     }
 
     if let Some(footer) = sig.footer {
-        if let Some(pos) = find_footer(
-            reader,
-            header_abs + sig.header.len() as u64,
-            max_end,
-            footer,
-        ) {
-            let end = pos + footer.len() as u64;
+        let search_start = header_abs.saturating_add(sig.header.len() as u64);
+        if let Some(pos) = find_footer(reader, search_start, max_end, footer) {
+            let end = pos.saturating_add(footer.len() as u64);
             return (
                 Some(end),
                 CarveConfidence::FooterMatched,
@@ -294,6 +313,10 @@ pub fn carve_reader<R: PositionalRead + ?Sized>(
     if range_start >= range_end {
         return report;
     }
+    if opts.max_items == 0 {
+        report.truncated = true;
+        return report;
+    }
 
     let mut by_first: Vec<Vec<usize>> = vec![Vec::new(); 256];
     for (i, s) in SIGNATURES.iter().enumerate() {
@@ -302,7 +325,12 @@ pub fn carve_reader<R: PositionalRead + ?Sized>(
         }
     }
 
-    let chunk = opts.chunk_size.max(64 * 1024) as usize;
+    // Chunk size is clamped so a caller cannot force an unbounded read
+    // allocation. The look-ahead (`overlap`) keeps a header that starts in
+    // the last bytes of a chunk visible in full.
+    let chunk = opts.chunk_size.clamp(64 * 1024, 64 * 1024 * 1024);
+    let max_header = SIGNATURES.iter().map(|s| s.header.len()).max().unwrap_or(1);
+    let overlap = max_header.saturating_sub(1) as u64;
     let mut pos = range_start;
     // Accepted candidate with a known end: later candidates starting inside
     // it are suppressed.
@@ -310,15 +338,22 @@ pub fn carve_reader<R: PositionalRead + ?Sized>(
     let mut accepted_starts: HashSet<u64> = HashSet::new();
 
     'outer: while pos < range_end {
-        let want = ((range_end - pos) as usize).min(chunk);
-        let buf = read_up_to(reader, pos, want);
+        let remaining = range_end - pos;
+        // Start positions to examine in this chunk; bytes beyond `want` are
+        // look-ahead only and are examined as starts in the next iteration.
+        let want = remaining.min(chunk) as usize;
+        let read_len = remaining.min(chunk.saturating_add(overlap)) as usize;
+        let buf = read_up_to(reader, pos, read_len);
         if buf.is_empty() {
             break;
         }
-        report.bytes_scanned += buf.len() as u64;
+        // Positions at or beyond `scan_limit` either lie in the look-ahead
+        // (examined next iteration) or could not be read.
+        let scan_limit = want.min(buf.len());
+        report.bytes_scanned += scan_limit as u64;
         let n = buf.len();
         let mut i = 0usize;
-        while i < n {
+        while i < scan_limit {
             let candidates = &by_first[buf[i] as usize];
             if candidates.is_empty() {
                 i += 1;
@@ -376,7 +411,7 @@ pub fn carve_reader<R: PositionalRead + ?Sized>(
                     match extract(reader, file_start, end, dir, &name, sig.extension) {
                         Ok((path, digest)) => {
                             item.sha256 = Some(digest);
-                            item.written_path = Some(path.to_string_lossy().to_string());
+                            item.written_path = Some(path.display().to_string());
                         }
                         Err(e) => {
                             item.validation
@@ -389,21 +424,28 @@ pub fn carve_reader<R: PositionalRead + ?Sized>(
                 }
                 accepted_starts.insert(file_start);
                 report.items.push(item);
-                if report.items.len() >= opts.max_items {
-                    report.truncated = true;
-                    break 'outer;
-                }
                 // Skip past this header so the same signature cannot match
                 // again inside its own header.
                 i += hlen;
                 advanced = true;
+                if report.items.len() >= opts.max_items {
+                    // "Truncated" means bytes were genuinely left unscanned;
+                    // hitting the item cap on the final byte of the range is
+                    // a complete scan.
+                    let pos_after = pos.saturating_add(scan_limit as u64);
+                    report.truncated = i < scan_limit || pos_after < range_end;
+                    break 'outer;
+                }
                 break;
             }
             if !advanced {
                 i += 1;
             }
         }
-        pos += n as u64;
+        if scan_limit == 0 {
+            break;
+        }
+        pos += scan_limit as u64;
     }
 
     report
@@ -490,6 +532,115 @@ mod tests {
         assert_eq!(bytes.len(), 40);
         assert_eq!(png.sha256.as_deref().unwrap().len(), 64);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_candidates_that_straddle_a_chunk_boundary() {
+        // 64 KiB chunks: the PNG header starts two bytes before the first
+        // boundary and the JPEG header starts one byte before it, so both
+        // span the boundary. Both must still be found exactly once.
+        let mut img = vec![0x41u8; 192 * 1024];
+        let png_at = 64 * 1024 - 2;
+        put(&mut img, png_at, b"\x89PNG\r\n\x1a\n");
+        put(&mut img, png_at + 40, b"IEND\xae\x42\x60\x82");
+        // Second boundary: 128 KiB. The PNG above ends before it.
+        let jpg_at = 128 * 1024 - 1;
+        put(&mut img, jpg_at, b"\xff\xd8\xff");
+        put(&mut img, jpg_at + 33, b"\xff\xd9");
+        let opts = CarveOptions {
+            chunk_size: 64 * 1024,
+            ..CarveOptions::default()
+        };
+        let r = carve_reader(&img[..], 0, img.len() as u64, &opts);
+        let pngs: Vec<_> = r.items.iter().filter(|i| i.signature == "PNG").collect();
+        assert_eq!(pngs.len(), 1, "items: {:#?}", r.items);
+        assert_eq!(pngs[0].offset, png_at as u64);
+        assert_eq!(pngs[0].size, Some(48));
+        let jpgs: Vec<_> = r.items.iter().filter(|i| i.signature == "JPEG").collect();
+        assert_eq!(jpgs.len(), 1, "items: {:#?}", r.items);
+        assert_eq!(jpgs[0].offset, jpg_at as u64);
+        assert_eq!(jpgs[0].size, Some(35));
+        assert_eq!(r.bytes_scanned, img.len() as u64);
+    }
+
+    #[test]
+    fn failed_extraction_leaves_no_partial_file() {
+        // The scan and footer search read large windows; the extraction read
+        // is exactly the PNG's 108-byte extent. Fail only that read so the
+        // candidate is found but extraction errors halfway.
+        struct ExtractFailReader<'a>(&'a [u8]);
+        impl PositionalRead for ExtractFailReader<'_> {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+                if buf.len() == 108 {
+                    return Err(io::Error::other("simulated read failure"));
+                }
+                let start = offset as usize;
+                if start >= self.0.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.0.len() - start);
+                buf[..n].copy_from_slice(&self.0[start..start + n]);
+                Ok(n)
+            }
+        }
+
+        let mut img = vec![0x41u8; 128 * 1024];
+        put(&mut img, 0, b"\x89PNG\r\n\x1a\n");
+        put(&mut img, 100, b"IEND\xae\x42\x60\x82");
+        let dir =
+            std::env::temp_dir().join(format!("diskprobe_carve_partial_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let opts = CarveOptions {
+            write_dir: Some(dir.clone()),
+            ..CarveOptions::default()
+        };
+        let reader = ExtractFailReader(&img);
+        let r = carve_reader(&reader, 0, img.len() as u64, &opts);
+        let png = r.items.iter().find(|i| i.signature == "PNG").unwrap();
+        assert_eq!(png.confidence, CarveConfidence::FooterMatched);
+        assert!(png.sha256.is_none());
+        assert!(png.written_path.is_none());
+        assert!(png.validation.contains("extraction failed"));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .map(|d| d.filter_map(|e| e.ok()).collect())
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "unexpected files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item_limit_is_not_reported_as_truncation_at_the_end_of_the_range() {
+        // "MZ" is the last two bytes of the range and is the only candidate;
+        // stopping after it leaves nothing unscanned.
+        let img = b"AAAAAAMZ";
+        let opts = CarveOptions {
+            max_items: 1,
+            ..CarveOptions::default()
+        };
+        let r = carve_reader(&img[..], 0, img.len() as u64, &opts);
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.items[0].offset, 6);
+        assert!(!r.truncated);
+        assert_eq!(r.bytes_scanned, img.len() as u64);
+
+        // With an earlier candidate the remaining bytes are left unscanned.
+        let img2 = b"MZAAAA";
+        let r2 = carve_reader(&img2[..], 0, img2.len() as u64, &opts);
+        assert_eq!(r2.items.len(), 1);
+        assert!(r2.truncated);
+    }
+
+    #[test]
+    fn zero_item_limit_returns_no_candidates_and_is_truncated() {
+        let img = b"MZAAAA";
+        let opts = CarveOptions {
+            max_items: 0,
+            ..CarveOptions::default()
+        };
+        let r = carve_reader(&img[..], 0, img.len() as u64, &opts);
+        assert!(r.items.is_empty());
+        assert!(r.truncated);
+        assert_eq!(r.bytes_scanned, 0);
     }
 
     #[test]

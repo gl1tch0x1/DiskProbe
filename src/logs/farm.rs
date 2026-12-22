@@ -38,7 +38,7 @@ pub fn parse_page1(page: &[u8]) -> FarmSection {
         power_on_hours: u64_at(page, 51),
         power_cycle_count: None,
         assembly_date_yyww: None,
-        raw_pages_read: page.iter().copied().collect(),
+        raw_pages_read: page.to_vec(),
         note: "FARM field offsets are firmware-dependent. Cross-check with IDENTIFY and SMART."
             .into(),
     }

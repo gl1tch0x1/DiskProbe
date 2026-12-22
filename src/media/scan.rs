@@ -22,6 +22,14 @@ use std::fs::File;
 use std::io;
 use std::time::Instant;
 
+/// Upper bound on the streamed read buffer. A library caller cannot force an
+/// unbounded allocation through `chunk_size`.
+pub const MAX_SCAN_CHUNK: u64 = 64 * 1024 * 1024;
+
+fn effective_chunk(config: &MediaScanConfig) -> u64 {
+    config.chunk_size.clamp(1, MAX_SCAN_CHUNK)
+}
+
 /// Tunables for a media scan / one-pass manifest build.
 #[derive(Debug, Clone)]
 pub struct MediaScanConfig {
@@ -160,7 +168,7 @@ impl<'a> Scanner<'a> {
             want_manifest,
             capacity,
             started: Instant::now(),
-            buf: vec![0u8; config.chunk_size.max(1) as usize],
+            buf: vec![0u8; effective_chunk(config) as usize],
             complete_hasher: Sha256::new(),
             complete_prefix_ok: true,
             read_ranges_hasher: Sha256::new(),
@@ -217,7 +225,8 @@ impl<'a> Scanner<'a> {
         // not counted as scanned.
         let skip = ((512 - (start % 512)) % 512) as usize;
         if skip < bytes.len() {
-            for sec in bytes[skip..].chunks_exact(512) {
+            let (sectors, _) = bytes[skip..].as_chunks::<512>();
+            for sec in sectors {
                 self.sectors += 1;
                 if sec.iter().any(|&b| b != 0) {
                     self.nonzero += 1;
@@ -326,7 +335,7 @@ impl<'a> Scanner<'a> {
             total_bytes: self.capacity,
             range_start_bytes: 0,
             algorithm: "SHA-256".into(),
-            chunk_size_bytes: self.config.chunk_size,
+            chunk_size_bytes: effective_chunk(self.config),
             sectors_scanned: self.sectors,
             nonzero_sectors: self.nonzero,
             read_errors: self.unreadable.len() as u64,
@@ -425,15 +434,16 @@ pub fn scan_reader_one_pass<R: PositionalRead>(
     let mut sc = Scanner::new(config, want_manifest, capacity);
     progress(0, capacity);
 
-    let chunk = config.chunk_size.max(1);
-    let unit = config.fallback_unit.max(1);
+    let chunk = effective_chunk(config);
+    // Fallback reads are never larger than a streamed segment.
+    let unit = config.fallback_unit.clamp(1, chunk);
     let block_size = config.block_size.max(1);
     let mut offset: u64 = 0;
 
     while offset < capacity {
         // Segments never cross a manifest block boundary.
         let next_block = ((offset / block_size) + 1).saturating_mul(block_size);
-        let segment_end = (offset + chunk).min(next_block).min(capacity);
+        let segment_end = offset.saturating_add(chunk).min(next_block).min(capacity);
         let want = (segment_end - offset) as usize;
 
         // First attempt plus controlled retries of the whole segment.
@@ -481,7 +491,7 @@ pub fn scan_reader_one_pass<R: PositionalRead>(
         // extra attempt per unit.
         let mut truncated = false;
         while offset < segment_end {
-            let unit_end = (offset + unit).min(segment_end);
+            let unit_end = offset.saturating_add(unit).min(segment_end);
             let uwant = (unit_end - offset) as usize;
             let mut unit_attempts: u32 = 0;
             let mut ufilled = 0usize;

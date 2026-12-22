@@ -70,13 +70,7 @@ pub fn psi_status(s: &diskprobe::model::PsidStatus) -> &'static str {
 }
 
 pub fn verdict_label(l: &diskprobe::model::VerdictLabel) -> &'static str {
-    use diskprobe::model::VerdictLabel::*;
-    match l {
-        Fresh => "Fresh",
-        Inconclusive => "Inconclusive",
-        LikelyPreviouslyUsed => "Likely previously used",
-        StrongEvidenceOfPriorUse => "Strong evidence of prior use",
-    }
+    l.label()
 }
 
 pub fn hex_dump(bytes: &[u8]) -> String {

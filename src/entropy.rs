@@ -197,7 +197,8 @@ pub fn sample_offsets(capacity: u64, samples: u32, sample_bytes: u64) -> Vec<u64
     let span = capacity - len;
     let mut out = Vec::new();
     for i in 0..samples {
-        let off = span * i as u64 / (samples as u64 - 1);
+        // u128 keeps the multiply exact for media close to the u64 limit.
+        let off = (span as u128 * i as u128 / (samples as u64 - 1) as u128) as u64;
         let aligned = off / 4096 * 4096;
         if !out.contains(&aligned) {
             out.push(aligned);
@@ -205,6 +206,11 @@ pub fn sample_offsets(capacity: u64, samples: u32, sample_bytes: u64) -> Vec<u64
     }
     out
 }
+
+/// Upper bounds for one assessment, protecting against accidental
+/// allocation explosions from extreme library arguments.
+pub const MAX_SAMPLE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SAMPLES: u32 = 4096;
 
 fn read_up_to<R: PositionalRead + ?Sized>(
     reader: &R,
@@ -289,14 +295,16 @@ pub fn sample_reader<R: PositionalRead + ?Sized>(
     samples: u32,
     sample_bytes: u64,
 ) -> WipeAssessment {
-    let offsets = sample_offsets(capacity, samples, sample_bytes);
+    let effective_samples = samples.min(MAX_SAMPLES);
+    let effective_bytes = sample_bytes.min(MAX_SAMPLE_BYTES);
+    let offsets = sample_offsets(capacity, effective_samples, effective_bytes);
     let mut regions = Vec::with_capacity(offsets.len());
     let mut class_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut containers: Vec<ContainerHit> = Vec::new();
     let mut sampled_bytes = 0u64;
 
     for offset in offsets {
-        let want = sample_bytes.min(capacity.saturating_sub(offset)) as usize;
+        let want = effective_bytes.min(capacity.saturating_sub(offset)) as usize;
         let (buf, error) = read_up_to(reader, offset, want);
         sampled_bytes += buf.len() as u64;
         if !buf.is_empty() {
@@ -361,17 +369,37 @@ pub fn sample_reader<R: PositionalRead + ?Sized>(
             h.kind, h.offset, h.confidence
         ));
     }
+    let partial_regions = regions
+        .iter()
+        .filter(|r| r.error.is_some() || r.read_bytes < r.requested_bytes)
+        .count() as u64;
+    if partial_regions > 0 {
+        indicators.push(format!(
+            "{partial_regions} of {} sampled region(s) were partially or fully unreadable; see the per-region errors and read-byte counts.",
+            regions.len()
+        ));
+    }
     if total_regions == 0 {
         indicators.push("No sampled region could be read.".into());
     }
 
-    let limitations = vec![
+    let mut limitations = vec![
         "Only evenly spaced samples were read; regions between samples, and all unreadable regions, were not assessed.".to_string(),
         "Zero or high-entropy samples are statistical indicators: they do not prove a wipe tool was used, nor which tool or pass count.".to_string(),
         "Overwrite passes that were later overwritten, or random data in encrypted/compressed volumes, look identical to a wipe in byte statistics.".to_string(),
         "VeraCrypt/TrueCrypt, PGP Disk and FileVault volumes without a documented public header magic are not detectable by magic here; absence of a container hit is not evidence of absence.".to_string(),
         "Filesystem-level secure-deletion traces ($LogFile, $UsnJrnl, tool artifacts, timestamps) are not analysed by this module.".to_string(),
     ];
+    if sample_bytes > MAX_SAMPLE_BYTES {
+        limitations.push(format!(
+            "Requested sample size {sample_bytes} bytes exceeds the per-sample cap of {MAX_SAMPLE_BYTES} bytes; each region was capped at {effective_bytes} bytes."
+        ));
+    }
+    if samples > MAX_SAMPLES {
+        limitations.push(format!(
+            "Requested sample count {samples} exceeds the cap of {MAX_SAMPLES}; only {effective_samples} regions were sampled."
+        ));
+    }
 
     WipeAssessment {
         capacity_bytes: capacity,

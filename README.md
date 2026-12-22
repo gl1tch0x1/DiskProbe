@@ -28,9 +28,9 @@
 
 ## Overview
 
-**DiskProbe** is a comprehensive, cross-platform storage forensics and data recovery tool designed for professional analysts, forensic investigators, system administrators, and data recovery specialists. It provides deep kernel-level access to storage devices, combining advanced ATA/NVMe diagnostics, SMART monitoring, hidden area detection, filesystem timeline analysis, raw media forensics, partition recovery, entropy analysis, file carving, and sector health assessment into a unified, production-ready platform.
+**DiskProbe** is a comprehensive, cross-platform storage forensics and data recovery tool designed for professional analysts, forensic investigators, system administrators, and data recovery specialists. It provides low-level read-only access to storage devices through documented OS and pass-through interfaces, combining ATA/NVMe diagnostics, SMART monitoring, hidden area detection, filesystem timeline analysis, raw media forensics, partition recovery, entropy analysis, file carving, and sector health assessment into a unified toolkit.
 
-The tool operates at the lowest possible level, bypassing operating system abstractions to provide accurate, verifiable, and forensically sound results. Every operation is meticulously documented with provenance tracking, ensuring chain of custody compliance for legal and investigative purposes.
+The tool queries devices directly where the platform allows it and records what was observed, what was unavailable and why. Every query is documented with provenance tracking. Results are evidence to interpret: completeness, unreadable ranges, collection status and limitations are reported explicitly, and the tool does not claim to certify a device or replace chain-of-custody procedures.
 
 ### Key Capabilities
 
@@ -144,10 +144,17 @@ The tool operates at the lowest possible level, bypassing operating system abstr
 ### 📋 Forensic Integrity & Audit
 
 - **Provenance Tracking**: Every query documented with source, command, timestamp, and status
-- **Tamper-Evident Audit Log**: Hash-chained JSONL entries with SHA-256 verification
-- **Chain of Custody**: Complete operation history for legal proceedings
-- **Digest Sidecars**: SHA-256 checksums for report integrity verification
+  (`collected`, `partial`, `unavailable`, `not_supported`, `not_queried`)
+- **Tamper-Evident Audit Log**: Hash-chained JSONL entries with SHA-256 verification; the
+  chain detects later edits or removals, but it is not tamper-proof and does not prevent them
+- **Audit Trail**: Appends scan and report details (digests, paths, completion state) for
+  later review; it is not a substitute for a formal chain-of-custody procedure
+- **Digest Sidecars**: SHA-256 checksums for report integrity verification, written atomically
+- **Atomic Report Writes**: Report, HTML and manifest files are written to a temporary file,
+  flushed, and renamed into place so a failure never leaves a truncated file
 - **Static HTML Reports**: Self-contained, escaped, script-free documentation
+- **Output Safety Guards**: Output paths that resolve to the read-only target (or to each
+  other) are rejected, and carved files are never written into the target's directory
 
 ### 🎨 Dual Interface
 
@@ -411,6 +418,16 @@ sudo diskprobe scan /dev/sda \
     --custody audit.jsonl
 ```
 
+Notes:
+
+- `--retries` is capped at 16; larger values are clamped and a warning is printed.
+- `--out`, `--manifest`, `--html`, `--custody` and the implicit `<report>.sha256`
+  sidecar must not resolve to the target image/device or to each other. The check
+  runs before the scan starts, so a mistaken `--out image.dd` is refused rather
+  than truncating the evidence after reading it.
+- If an existing audit log does not end with a newline, `--custody` refuses to
+  append to it and leaves the file untouched.
+
 #### Deep Analysis
 
 ```bash
@@ -444,6 +461,22 @@ sudo diskprobe analyze /dev/sda \
     --out recovery-report.json
 ```
 
+Deep-analysis option rules:
+
+- `--recovered-dir` requires `--carve`, and must not be the directory that
+  contains the source; it must not point to a non-directory path.
+- `--recover-passes` requires `--manifest`. If the manifest records no
+  unreadable ranges, recovery is skipped with a message instead of inventing work.
+- `--sector-size` must be a power of two from 512 to 65536.
+- `--samples` and `--sample-mib` must be at least 1 when `--entropy` is set;
+  `--max-carve-items` must be at least 1; `--start + --length` must not overflow.
+- `--unit` must be between 1 byte and 64 MiB. Library-level recovery clamps
+  passes (64), retries per unit (16) and unit size (64 MiB), and records any
+  clamp in the report's limitations.
+- Entropy sampling is bounded to 4096 samples and 64 MiB of sample bytes; any
+  clamp is disclosed in the result's limitations.
+- `--out` / `--html` follow the same output-safety rule as `scan`.
+
 #### Manifest Comparison
 
 ```bash
@@ -468,6 +501,11 @@ sudo diskprobe analyze /dev/sda \
 # Verify with audit log
 ./diskprobe verify report.json --custody audit.jsonl
 ```
+
+`verify` accepts only the schemas this build understands: `diskprobe/v0.3`,
+`diskprobe/v0.4` (scan reports) and `diskprobe/deep-v1` (deep analysis). An
+unrecognized schema makes verification fail even if a digest matches. Without
+`--digest`, `<report>.sha256` is checked when present.
 
 ### Graphical User Interface
 
@@ -539,7 +577,11 @@ Tracks every query with source, command, timestamp, status, and byte count.
 ```
 
 #### Media Analysis
-Complete scan statistics with hashing and error tracking.
+Media scan statistics with hashing and error tracking. `complete` is `true`
+only when every planned byte was read; `device_sha256` is `null` otherwise and
+`unreadable_ranges` records the exact failed ranges. Bytes that a later
+recovery pass successfully re-read are reported separately and are never folded
+into the original digest; re-run `scan` for an updated digest.
 
 ```json
 {
@@ -562,13 +604,19 @@ Complete scan statistics with hashing and error tracking.
 ```
 
 #### Partitions
-MBR/GPT analysis with partition entries and lost partition candidates.
+MBR/GPT analysis with partition entries, recovered candidates, issues and
+limitations. Optional for compatibility with older reports.
 
 #### Health
-Sector health grading with observations and recommendations.
+Rule-based summary of reported counters and media-read results: `healthy`,
+`caution`, `degraded`, `critical` or `unknown`. It is not a failure prediction.
+A section with no observed counters grades `unknown`, never `healthy`.
 
 #### Verdict
-Prior-use assessment with score (0-100) and confidence level.
+Prior-use assessment with score (0-100), label and reasons. A zero score is
+labelled `inconclusive` when no evidence was collected or when the media scan
+is partial; it is labelled `fresh` only for a complete scan with no adverse
+findings. It is an indicator, not proof that a drive is new.
 
 ---
 
@@ -584,30 +632,36 @@ DiskProbe performs comprehensive partition table analysis:
 - **Confidence Scoring**: Each partition entry includes confidence level
 - **Issue Reporting**: Table corruption, invalid entries, and anomalies
 
-**Example Output:**
+**Example Output (abridged):**
 ```json
 {
   "partitions": {
     "scheme": "gpt",
     "protective_mbr": true,
-    "primary_gpt_valid": true,
-    "backup_gpt_valid": true,
+    "disk_guid": "01234567-89ab-cdef-0123-456789abcdef",
+    "sector_size": 512,
+    "primary_table_valid": true,
+    "backup_table_valid": true,
     "entries": [
       {
         "index": 0,
-        "type_guid": "...",
-        "name": "EFI System Partition",
-        "first_lba": 2048,
-        "last_lba": 1050623,
+        "source": "GPT primary",
+        "type_id": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+        "type_name": "EFI System",
+        "start_lba": 2048,
+        "sector_count": 1048576,
         "size_bytes": 536870912,
-        "source": "primary_gpt",
+        "bootable": false,
+        "gpt_name": "EFI System Partition",
+        "guid": "01234567-89ab-cdef-0123-456789abcdef",
+        "status": "in_table",
         "confidence": "high"
       }
     ],
-    "lost_candidates": [...],
+    "recovered_candidates": [],
     "issues": [],
-    "tables_read": 2,
-    "bytes_scanned": 8388608,
+    "tables_read": ["GPT primary", "GPT backup"],
+    "bytes_scanned_for_signatures": 8388608,
     "limitations": []
   }
 }
@@ -639,8 +693,12 @@ Signature-based file recovery:
   - `size_validated`: File size field matches expected
   - `footer_matched`: End-of-file marker found
   - `header_only`: Only header signature detected
-- **Safe Extraction**: Files written only to specified directory
-- **Metadata**: Preserves timestamps and structural information
+- **Safe Extraction**: Bytes are written only for `size_validated` and
+  `footer_matched` items, only when `--recovered-dir` is given, through a
+  `.partial` temporary file renamed on completion; header-only hits are never
+  extracted
+- **Metadata**: Records the range, signature, confidence, validation method and
+  any extraction path; timestamps are not invented for carved files
 
 **Supported Formats:**
 - Documents: PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, ODT, RTF
@@ -738,12 +796,19 @@ Targeted re-reading of unreadable sectors:
 
 ### Read-Only Operation
 
-DiskProbe is designed to be **completely non-destructive**:
+DiskProbe is designed to be **non-destructive**:
 
-- All device access is read-only
-- No writes to source devices
-- Recovered files written only to user-specified directories
-- Original data integrity preserved
+- Device reads use read-only documented interfaces; no command that writes,
+  resets, unlocks or sanitizes the source is issued
+- On Windows a device handle may be opened with write access because the
+  ATA/NVMe pass-through ioctls require it, but DiskProbe only sends read-style
+  queries through it
+- Recovered files are written only to the user-specified `--recovered-dir`,
+  never into the source's directory, and never for header-only hits
+- Output paths that resolve to the source image/device or to each other are
+  rejected before scanning begins
+- Reports, HTML, manifests and sidecars are written atomically so a failed
+  write does not leave a truncated file that looks complete
 
 ### Privilege Requirements
 
@@ -751,13 +816,17 @@ DiskProbe is designed to be **completely non-destructive**:
 - **Windows**: Administrator for `\\.\PhysicalDrive` access
 - **macOS**: Root for raw device access
 
-### Forensic Compliance
+### Forensic Integrity
 
-- **Chain of Custody**: Complete operation audit trail
-- **Provenance Tracking**: Every query documented
-- **Tamper Detection**: Hash-chained audit logs
-- **Integrity Verification**: SHA-256 digest sidecars
-- **Reproducibility**: Deterministic scan results
+- **Audit Trail**: Append-only hash-chained JSONL log of scans and reports
+- **Provenance Tracking**: Every query documented with its collection status
+- **Tamper Detection**: The hash chain reveals edits, insertions or truncation
+  after the fact; it is tamper-evident, not tamper-proof, and anyone who can
+  rewrite the whole log can recompute the chain
+- **Integrity Verification**: SHA-256 digest sidecars for reports and manifests
+- **Limitations, not guarantees**: DiskProbe does not certify devices, fit for
+  legal proceedings, or reproduce results across different hardware/firmware;
+  reports describe what was observed through the interfaces available at scan time
 
 ### Data Privacy
 
@@ -770,32 +839,33 @@ DiskProbe is designed to be **completely non-destructive**:
 
 ## Performance
 
-### Benchmarks
+### Performance Notes
 
-**Typical Scan Times** (1 TB SSD):
+No benchmark figures are published because throughput depends on the device,
+transport (USB bridge, SATA, NVMe), sector size and the number of read errors.
+Measure on the hardware you use.
 
-| Operation | Time | Notes |
-|-----------|------|-------|
-| Metadata Only | ~30 seconds | Device ID, SMART, partition tables |
-| Full Media Scan | ~2-4 hours | SHA-256 hashing of all sectors |
-| Entropy Analysis | ~10-20 minutes | Sampled analysis (16 samples × 2 MiB) |
-| File Carving | ~1-3 hours | Depends on data density |
-| Multi-Pass Recovery | Variable | Depends on unreadable sector count |
+**Design choices that bound cost:**
 
-**Optimization Features:**
-
-- One-pass scanning (no redundant reads)
-- Chunked I/O (1 MiB blocks)
-- Parallel processing where possible
-- Memory-efficient streaming
-- Configurable retry policies
+- One-pass scanning: the media digest and the block manifest are built in the
+  same read pass, with no second full read
+- Chunked, streaming I/O (1 MiB media-scan chunks by default; bounded to 64 MiB
+  even for library callers)
+- Configurable retry policy (capped at 16) with smaller-read fallback only on
+  failed ranges
+- Entropy sampling is bounded (at most 4096 samples and 64 MiB total) and
+  disclosed as sampled rather than whole-device
+- Recovery limits: 64 passes, 16 retries per unit, 64 MiB units
+- Carving can be bounded with `--start` / `--length`
 
 ### Resource Usage
 
-- **Memory**: ~100-500 MB (depends on scan type)
-- **CPU**: Single-threaded for I/O, multi-threaded for hashing
-- **Disk I/O**: Sequential read optimized
-- **Network**: None (fully offline)
+- **Memory**: streaming buffers sized by the chunk size plus the report and
+  manifest structures; carving and entropy sampling are bounded as above
+- **CPU**: single-threaded; no parallelism is used today
+- **Disk I/O**: sequential reads for the media scan; targeted reads for
+  partition tables, entropy samples, carving and recovery
+- **Network**: none (fully offline)
 
 ---
 
@@ -934,24 +1004,43 @@ RUST_LOG=debug cargo run -- scan /dev/sda
 
 ## Roadmap
 
-### Planned Features
+### Possible Future Enhancements
 
-- [ ] macOS IOKit kernel extension
-- [ ] GPU-accelerated carving
-- [ ] Machine learning-based file type detection
-- [ ] Distributed scanning across multiple machines
-- [ ] Cloud report storage
-- [ ] Plugin system for custom signatures
-- [ ] Real-time collaborative analysis
-- [ ] Mobile app (iOS/Android)
+- [ ] Plugin system for custom carve signatures (with the same validation rules)
+- [ ] Additional filesystem timeline parsers
+- [ ] Expanded hardware validation matrix for ATA/NVMe pass-through
+
+### Explicitly Declined (with reasons)
+
+- **Kernel-mode drivers / IOKit kernel extension**: increase crash and data-corruption
+  risk on evidence machines; documented user-space interfaces are sufficient for
+  read-only probes.
+- **GPU-accelerated carving**: no hardware-validated parity with the CPU path and no
+  demonstrated bottleneck on evidence-sized ranges; would add unvalidated code.
+- **Machine-learning file-type detection**: probabilistic guesses do not fit an
+  evidence tool that reports observed facts with confidence levels; signature,
+  size and footer validation are auditable.
+- **Multi-language rewrite**: increases maintenance and review surface; the codebase
+  is Rust core + CLI + GUI, with small existing C/`.rc` shims.
+- **Cloud report storage / real-time collaboration**: would introduce network
+  transmission (against the local-only design) and custody questions.
+- **Mobile app**: small screens and sandboxed storage APIs do not fit raw-device
+  access or long-running scans.
 
 ### Known Limitations
 
-- macOS support is limited
-- No write operations (read-only by design)
-- Requires elevated privileges
-- Large drives require significant time
-- Some encrypted regions cannot be analyzed
+- macOS support is limited; device access paths are not hardware-tested on every OS build
+- ATA/NVMe pass-through and health parsing have not been validated against every
+  bridge, USB enclosure or firmware
+- No write, reset, unlock or sanitize operations (read-only by design)
+- Raw device access requires elevated privileges
+- Large drives require significant time; entropy sampling and carving ranges may
+  need to be bounded with `--start` / `--length`
+- Unreadable ranges are reported, not silently replaced; a partial media scan
+  never yields a whole-device digest or a `fresh` verdict
+- Some encrypted or vendor-obfuscated regions cannot be analysed
+- Heuristic indicators (health grade, wipe entropy, prior-use score, tamper/wipe
+  signals) are evidence to interpret, not proof of device history or intent
 
 ---
 

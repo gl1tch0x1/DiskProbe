@@ -51,11 +51,12 @@ pub fn read_usbstor_times(serial: &str) -> Result<UsbStorTimes> {
                 Ok(k) => k,
                 Err(_) => continue,
             };
-            let mut out = UsbStorTimes::default();
-            out.first_install = read_ft(&props, "0065");
-            out.last_install = read_ft(&props, "0064");
-            out.last_arrival = read_ft(&props, "0066");
-            out.last_removal = read_ft(&props, "0067");
+            let out = UsbStorTimes {
+                first_install: read_ft(&props, "0065"),
+                last_install: read_ft(&props, "0064"),
+                last_arrival: read_ft(&props, "0066"),
+                last_removal: read_ft(&props, "0067"),
+            };
             if out.first_install.is_some() || out.last_arrival.is_some() {
                 return Ok(out);
             }

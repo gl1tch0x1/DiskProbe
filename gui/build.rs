@@ -2,7 +2,7 @@
 //!
 //! On Windows/MSVC targets, compile `diskprobe.rc` (application icon +
 //! version info) with `rc.exe` and link the resulting `.res` into
-//! `diskprobe-gui.exe`. On other targets — or if `rc.exe` is unavailable —
+//! `diskprobe-gui.exe`. On other targets - or if `rc.exe` is unavailable -
 //! the build still succeeds and simply embeds no icon (a cargo warning
 //! says so). The icon is original artwork generated for this project
 //! (`gui/assets/diskprobe.ico`); no third-party assets are used.

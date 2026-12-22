@@ -136,7 +136,7 @@ pub fn analyze_reader<R: PositionalRead + ?Sized>(
                 ));
             }
             Some(_) => limitations.push(
-                "Multi-pass re-read was requested but no unreadable ranges were supplied; pass the manifest of a prior scan (--manifest)."
+                "Multi-pass re-read was requested but no unreadable ranges were supplied; the manifest of the prior scan may have recorded none, or no manifest was given. Nothing was re-read."
                     .into(),
             ),
             None => limitations.push("Multi-pass re-read skipped: target capacity is unknown.".into()),
