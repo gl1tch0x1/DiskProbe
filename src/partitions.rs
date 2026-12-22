@@ -274,6 +274,15 @@ fn parse_gpt_header(buf: &[u8]) -> Option<GptHeader> {
     })
 }
 
+/// Byte length of a GPT entry array, or `None` when the header's geometry is
+/// implausible (guards every division/slice in the entry parser).
+fn gpt_array_len(h: &GptHeader) -> Option<usize> {
+    if h.num_entries == 0 || h.num_entries > 1024 || !(128..=4096).contains(&h.entry_size) {
+        return None;
+    }
+    (h.num_entries as usize).checked_mul(h.entry_size as usize)
+}
+
 fn parse_gpt_entries(
     buf: &[u8],
     header: &GptHeader,
@@ -284,6 +293,9 @@ fn parse_gpt_entries(
     let count = header.num_entries as usize;
     // Tolerate a short tail: parse as many complete entries as are present.
     let mut out = Vec::new();
+    if entry_size < 128 {
+        return out;
+    }
     let usable = buf.len() / entry_size;
     for i in 0..count.min(usable) {
         let e = &buf[i * entry_size..i * entry_size + 128];
@@ -425,7 +437,26 @@ const FS_SIGNATURES: &[FsSignature] = &[
 
 fn signature_at(sector: &[u8], sig: &FsSignature) -> bool {
     let end = sig.offset + sig.magic.len();
-    sector.len() >= end && &sector[sig.offset..end] == sig.magic
+    if sector.len() < end || &sector[sig.offset..end] != sig.magic {
+        return false;
+    }
+    // Short magics (2 bytes for ext, 2 for HFS+, 4 for mdadm) would otherwise
+    // match by chance in random data. Apply cheap plausibility checks on
+    // adjacent header fields before calling it a candidate.
+    match sig.name {
+        "ext2/3/4" => {
+            let inodes = u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]);
+            let blocks = u32::from_le_bytes([sector[4], sector[5], sector[6], sector[7]]);
+            let log_block = u32::from_le_bytes([sector[24], sector[25], sector[26], sector[27]]);
+            inodes > 0 && blocks > 0 && log_block <= 6
+        }
+        "HFS+" => sector.len() > 1026 && (sector[1026] == 4 || sector[1026] == 5),
+        "mdadm 1.x" => {
+            sector.len() >= 4104
+                && u32::from_le_bytes([sector[4100], sector[4101], sector[4102], sector[4103]]) == 1
+        }
+        _ => true,
+    }
 }
 
 /// Detect filesystem/volume signatures in sectors not covered by any table
@@ -457,8 +488,10 @@ fn scan_for_candidates<R: PositionalRead + ?Sized>(
     let stride_bytes = sectors_per_window * sector_len;
     let mut scanned = 0u64;
     let mut base_lba = 0u64;
-    while base_lba * sector_size < limit {
-        let off = base_lba * sector_size;
+    while let Some(off) = base_lba.checked_mul(sector_size) {
+        if off >= limit {
+            break;
+        }
         let want = ((limit - off) as usize).min(stride_bytes + max_sig_end);
         let buf = match read_exact_at(reader, off, want) {
             Ok(b) => b,
@@ -468,7 +501,10 @@ fn scan_for_candidates<R: PositionalRead + ?Sized>(
                     detail: format!("window at offset {off} unreadable: {e}"),
                     severity: "warning".into(),
                 });
-                base_lba += sectors_per_window as u64;
+                match base_lba.checked_add(sectors_per_window as u64) {
+                    Some(next) => base_lba = next,
+                    None => break,
+                }
                 continue;
             }
         };
@@ -512,7 +548,13 @@ fn scan_for_candidates<R: PositionalRead + ?Sized>(
                 });
             }
         }
-        base_lba += sectors as u64;
+        if sectors == 0 {
+            break;
+        }
+        match base_lba.checked_add(sectors as u64) {
+            Some(next) => base_lba = next,
+            None => break,
+        }
     }
     scanned
 }
@@ -597,8 +639,10 @@ pub fn analyze<R: PositionalRead + ?Sized>(
             let mut guard = 0;
             while guard < 128 && visited.insert(ebr_lba) {
                 guard += 1;
-                let Ok(ebr) = read_exact_at(reader, ebr_lba * sector_size, sector_size as usize)
-                else {
+                let ebr = ebr_lba
+                    .checked_mul(sector_size)
+                    .map(|off| read_exact_at(reader, off, sector_size as usize));
+                let Some(Ok(ebr)) = ebr else {
                     issues.push(PartitionIssue {
                         code: "EBR_UNREADABLE".into(),
                         detail: format!("EBR at LBA {ebr_lba} could not be read"),
@@ -629,7 +673,10 @@ pub fn analyze<R: PositionalRead + ?Sized>(
                 }
                 let next = parts[1];
                 if (next.type_id == 0x05 || next.type_id == 0x0F) && next.start_lba != 0 {
-                    ebr_lba = base + next.start_lba as u64;
+                    match base.checked_add(next.start_lba as u64) {
+                        Some(next_lba) => ebr_lba = next_lba,
+                        None => break,
+                    }
                 } else {
                     break;
                 }
@@ -642,9 +689,22 @@ pub fn analyze<R: PositionalRead + ?Sized>(
     }
 
     // GPT: primary at LBA 1, backup at the last sector.
-    let primary = read_exact_at(reader, sector_size, 512).ok();
+    let total_sectors = capacity / sector_size;
+    let primary = match read_exact_at(reader, sector_size, 512) {
+        Ok(buf) => Some(buf),
+        Err(e) => {
+            if protective && total_sectors >= 2 {
+                issues.push(PartitionIssue {
+                    code: "GPT_PRIMARY_HEADER_UNREADABLE".into(),
+                    detail: format!("LBA 1 (GPT primary header) could not be read: {e}"),
+                    severity: "high".into(),
+                });
+            }
+            None
+        }
+    };
     let mut gpt_parsed = false;
-    if let Some(buf) = primary.as_ref() {
+    if let Some(buf) = primary.as_deref() {
         if let Some(h) = parse_gpt_header(buf) {
             tables_read.push("LBA 1 (GPT primary header)".into());
             primary_valid = Some(h.crc_ok);
@@ -655,9 +715,13 @@ pub fn analyze<R: PositionalRead + ?Sized>(
                     severity: "high".into(),
                 });
             }
-            if h.num_entries <= 1024 && (128..=4096).contains(&h.entry_size) {
-                let arr_len = (h.num_entries as usize) * (h.entry_size as usize);
-                if let Ok(arr) = read_exact_at(reader, h.entries_lba * sector_size, arr_len) {
+            if let Some(arr_len) = gpt_array_len(&h) {
+                let arr_read = h
+                    .entries_lba
+                    .checked_mul(sector_size)
+                    .ok_or_else(|| io::Error::other("entry-array LBA overflows the byte address"))
+                    .and_then(|off| read_exact_at(reader, off, arr_len));
+                if let Ok(arr) = arr_read {
                     tables_read.push(format!(
                         "GPT entry array at LBA {} ({} entries)",
                         h.entries_lba, h.num_entries
@@ -702,15 +766,18 @@ pub fn analyze<R: PositionalRead + ?Sized>(
 
     // Backup GPT. Prefer the alternate LBA from a parsed header; otherwise
     // assume the last sector.
-    let last_lba = capacity / sector_size;
+    let last_lba = total_sectors;
     let backup_lba = primary
         .as_deref()
         .and_then(parse_gpt_header)
         .map(|h| h.alt_lba)
-        .filter(|&l| l > 1 && l < last_lba.saturating_add(1))
+        .filter(|&l| l > 1 && l < last_lba)
         .unwrap_or_else(|| last_lba.saturating_sub(1));
     if backup_lba > 1 {
-        if let Ok(buf) = read_exact_at(reader, backup_lba * sector_size, 512) {
+        if let Some(buf) = backup_lba
+            .checked_mul(sector_size)
+            .and_then(|off| read_exact_at(reader, off, 512).ok())
+        {
             if let Some(h) = parse_gpt_header(&buf) {
                 tables_read.push(format!("LBA {backup_lba} (GPT backup header)"));
                 backup_valid = Some(h.crc_ok);
@@ -721,22 +788,25 @@ pub fn analyze<R: PositionalRead + ?Sized>(
                         severity: "medium".into(),
                     });
                 }
-                if !gpt_parsed
-                    && h.crc_ok
-                    && h.num_entries <= 1024
-                    && (128..=4096).contains(&h.entry_size)
-                {
-                    let arr_len = (h.num_entries as usize) * (h.entry_size as usize);
-                    if let Ok(arr) = read_exact_at(reader, h.entries_lba * sector_size, arr_len) {
-                        if crc32(&arr) == h.entries_crc32 {
-                            scheme = Some("gpt".into());
-                            disk_guid = Some(h.disk_guid.clone());
-                            entries = parse_gpt_entries(&arr, &h, "GPT backup", sector_size);
-                            issues.push(PartitionIssue {
-                                code: "GPT_PRIMARY_DAMAGED_BACKUP_USED".into(),
-                                detail: "Primary GPT was damaged; entries were taken from the verified backup table".into(),
-                                severity: "high".into(),
-                            });
+                if !gpt_parsed && h.crc_ok {
+                    if let Some(arr_len) = gpt_array_len(&h) {
+                        if let Some(arr) = h
+                            .entries_lba
+                            .checked_mul(sector_size)
+                            .and_then(|off| read_exact_at(reader, off, arr_len).ok())
+                        {
+                            if crc32(&arr) == h.entries_crc32 {
+                                scheme = Some("gpt".into());
+                                disk_guid = Some(h.disk_guid.clone());
+                                entries =
+                                    parse_gpt_entries(&arr, &h, "GPT backup", sector_size);
+                                gpt_parsed = true;
+                                issues.push(PartitionIssue {
+                                    code: "GPT_PRIMARY_DAMAGED_BACKUP_USED".into(),
+                                    detail: "Primary GPT was damaged; entries were taken from the verified backup table".into(),
+                                    severity: "high".into(),
+                                });
+                            }
                         }
                     }
                 }
@@ -747,6 +817,40 @@ pub fn analyze<R: PositionalRead + ?Sized>(
     if scheme.is_none() && !mbr_entries.is_empty() {
         scheme = Some("mbr".into());
         entries = mbr_entries;
+    }
+
+    // Cross-check table geometry against the reported device end. A damaged
+    // or stale table frequently points past the end of the medium.
+    let mut beyond = 0u64;
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for e in &entries {
+        if e.sector_count == 0 || e.status != PartitionStatus::InTable {
+            continue;
+        }
+        let end = e.start_lba.saturating_add(e.sector_count);
+        if e.start_lba >= total_sectors || end > total_sectors {
+            beyond += 1;
+        }
+        spans.push((e.start_lba, end));
+    }
+    if beyond > 0 {
+        issues.push(PartitionIssue {
+            code: "PARTITION_BEYOND_DEVICE_END".into(),
+            detail: format!(
+                "{beyond} table entr{} extend beyond the reported device end (LBA {total_sectors})",
+                if beyond == 1 { "y" } else { "ies" }
+            ),
+            severity: "medium".into(),
+        });
+    }
+    spans.sort_unstable();
+    let overlaps = spans.windows(2).filter(|w| w[1].0 < w[0].1).count();
+    if overlaps > 0 {
+        issues.push(PartitionIssue {
+            code: "PARTITION_ENTRIES_OVERLAP".into(),
+            detail: format!("{overlaps} pair(s) of table entries overlap"),
+            severity: "medium".into(),
+        });
     }
 
     // Cross-check: a GPT disk whose protective MBR is missing is suspicious
@@ -771,9 +875,13 @@ pub fn analyze<R: PositionalRead + ?Sized>(
         &mut issues,
     );
 
+    let scan_limit = capacity.min(opts.scan_bytes);
     let mut limitations = vec![
         "Signature-based candidates are indicators, not recovered partitions: a boot-sector magic can survive deletion, belong to a nested image, or occur by chance.".to_string(),
-        "Only the first bytes of the media were scanned for signatures; later partitions are not enumerated here.".to_string(),
+        format!(
+            "The signature scan covered only the first {scan_limit} byte(s) of the media; partitions starting beyond that prefix are not enumerated here."
+        ),
+        "Short filesystem signatures (ext, HFS+, mdadm) are accepted only when adjacent header fields are also plausible; other formats rely on their documented magic alone.".to_string(),
         "DiskProbe does not mount, repair, or write partition tables.".to_string(),
     ];
     if !entries.is_empty() && scheme.is_none() {
@@ -876,8 +984,60 @@ mod tests {
         // NTFS boot sector inside the declared partition, and an ext
         // superblock in unallocated space.
         img[2048 * 512 + 3..2048 * 512 + 11].copy_from_slice(b"NTFS    ");
-        img[5000 * 512 + 1080..5000 * 512 + 1082].copy_from_slice(&[0x53, 0xEF]);
+        let ext = 5000 * 512;
+        img[ext..ext + 4].copy_from_slice(&1024u32.to_le_bytes()); // s_inodes_count
+        img[ext + 4..ext + 8].copy_from_slice(&4096u32.to_le_bytes()); // s_blocks_count
+        img[ext + 24..ext + 28].copy_from_slice(&2u32.to_le_bytes()); // s_log_block_size
+        img[ext + 1080..ext + 1082].copy_from_slice(&[0x53, 0xEF]);
         img
+    }
+
+    #[test]
+    fn bare_short_magic_does_not_become_an_ext_candidate() {
+        let mut img = build_disk();
+        // Remove the plausibility fields but keep the 2-byte 0x53EF magic at
+        // a sector boundary: this is what a random coincidence looks like.
+        let ext = 5000 * 512;
+        img[ext..ext + 8].fill(0);
+        img[ext + 24..ext + 28].fill(0);
+        let r = SliceReader(&img);
+        let s = analyze(&r, img.len() as u64, &PartitionOptions::default()).unwrap();
+        assert!(!s.recovered_candidates.iter().any(|c| c.type_name == "ext2/3/4"));
+    }
+
+    #[test]
+    fn malformed_gpt_entry_geometry_does_not_panic() {
+        let mut img = build_disk();
+        // Set entry_size = 0 and num_entries = u32::MAX in a CRC-valid header.
+        let h = &mut img[512..1024];
+        h[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+        h[84..88].copy_from_slice(&0u32.to_le_bytes());
+        h[16..20].fill(0);
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        let r = SliceReader(&img);
+        let s = analyze(&r, img.len() as u64, &PartitionOptions::default()).unwrap();
+        // Falls back to the valid backup table instead of crashing.
+        assert_eq!(s.scheme.as_deref(), Some("gpt"));
+        assert_eq!(s.entries.len(), 1);
+    }
+
+    #[test]
+    fn entry_past_device_end_is_reported() {
+        // MBR-only disk whose single entry claims far too many sectors for
+        // the 1 MiB image.
+        let mut small = vec![0u8; 1024 * 1024];
+        small[446 + 4] = 0x07;
+        small[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        small[446 + 12..446 + 16].copy_from_slice(&(1u32 << 20).to_le_bytes());
+        small[510] = 0x55;
+        small[511] = 0xAA;
+        let r = SliceReader(&small);
+        let s = analyze(&r, small.len() as u64, &PartitionOptions::default()).unwrap();
+        assert!(s
+            .issues
+            .iter()
+            .any(|i| i.code == "PARTITION_BEYOND_DEVICE_END"));
     }
 
     #[test]
