@@ -1,5 +1,9 @@
 # DiskProbe
 
+<p align="center">
+  <img src="gui/assets/diskprobe.ico" alt="DiskProbe Logo" width="128" height="128">
+</p>
+
 <div align="center">
 
 **Low-level storage forensics for ATA, NVMe, and raw media analysis**
