@@ -15,7 +15,7 @@ pub fn build(
         if let Some(t) = f.mkfs_time_utc {
             cross.push(CrossCheck {
                 source: format!("{}:mkfs_time", f.fstype),
-                value: t.to_rfc3339(),
+                value: t.to_string(),
                 role: "allocation_lower_bound".into(),
             });
         }
@@ -23,7 +23,7 @@ pub fn build(
     if let Some(t) = host_first_install {
         cross.push(CrossCheck {
             source: "windows_usbstor_0065".into(),
-            value: t.to_rfc3339(),
+            value: t.to_string(),
             role: "host_first_seen".into(),
         });
     }

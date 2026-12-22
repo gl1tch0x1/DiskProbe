@@ -1371,7 +1371,7 @@ where
                 "Filesystem: {} mkfs_time={:?}",
                 f.fstype,
                 f.mkfs_time_utc
-                    .map(|t| t.to_rfc3339())
+                    .map(|t| t.to_string())
                     .unwrap_or_else(|| "n/a".into())
             ),
         );
@@ -1421,8 +1421,8 @@ where
                 ScanStage::Timeline,
                 format!(
                     "USBSTOR: first_install={:?} last_arrival={:?}",
-                    usb.first_install.map(|t| t.to_rfc3339()),
-                    usb.last_arrival.map(|t| t.to_rfc3339())
+                    usb.first_install.map(|t| t.to_string()),
+                    usb.last_arrival.map(|t| t.to_string())
                 ),
             );
             (usb.first_install, usb.last_arrival)

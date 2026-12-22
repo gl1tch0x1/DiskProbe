@@ -28,6 +28,7 @@ enum ScanMessage {
     // carries short-lived worker messages.
     Event(Box<ScanEvent>),
     Finished(Box<Result<(Report, String), String>>),
+    Cancelled,
 }
 
 struct LogLine {
@@ -117,6 +118,7 @@ pub struct DiskprobeApp {
 
     // Scan state
     scanning: bool,
+    cancel_scan: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     scan_started: Option<Instant>,
     scan_finished: Option<Duration>,
     scan_device_path: Option<String>,
@@ -171,6 +173,7 @@ impl DiskprobeApp {
             write_manifest: false,
             manifest_path: manifest_default.to_string_lossy().to_string(),
             scanning: false,
+            cancel_scan: None,
             scan_started: None,
             scan_finished: None,
             scan_device_path: None,
@@ -301,25 +304,39 @@ impl DiskprobeApp {
         };
 
         let (tx, rx) = mpsc::channel::<ScanMessage>();
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_clone = cancel_flag.clone();
         let spawned = std::thread::Builder::new()
             .name("diskprobe-scan".into())
             .spawn(move || {
                 let tx_events = tx.clone();
                 let result = scan::scan_device_with_progress(&path, &opts, |ev| {
+                    if cancel_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Check for cancellation before sending events
+                        return;
+                    }
                     let _ = tx_events.send(ScanMessage::Event(Box::new(ev)));
                 })
                 .map_err(|e| e.to_string())
                 .and_then(|report| {
+                    if cancel_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err("Scan cancelled by user".to_string());
+                    }
                     serde_json::to_string_pretty(&report)
                         .map(|json| (report, json))
                         .map_err(|e| e.to_string())
                 });
-                let _ = tx.send(ScanMessage::Finished(Box::new(result)));
+                if cancel_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = tx.send(ScanMessage::Cancelled);
+                } else {
+                    let _ = tx.send(ScanMessage::Finished(Box::new(result)));
+                }
             });
         match spawned {
             Ok(_handle) => {
                 self.rx = Some(rx);
                 self.scanning = true;
+                self.cancel_scan = Some(cancel_flag);
                 self.scan_started = Some(Instant::now());
             }
             Err(e) => {
@@ -331,6 +348,17 @@ impl DiskprobeApp {
                     format!("Could not start scan worker: {e}"),
                 );
             }
+        }
+    }
+
+    fn cancel_scan(&mut self) {
+        if let Some(ref cancel) = self.cancel_scan {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.push_log(
+                LogLevel::Info,
+                None,
+                "Scan cancellation requested".to_string(),
+            );
         }
     }
 
@@ -368,6 +396,15 @@ impl DiskprobeApp {
                 ScanMessage::Finished(res) => {
                     got_finished = true;
                     self.finish_scan(*res);
+                }
+                ScanMessage::Cancelled => {
+                    got_finished = true;
+                    self.scanning = false;
+                    self.rx = None;
+                    self.cancel_scan = None;
+                    let msg = "Scan cancelled by user".to_string();
+                    self.scan_error = Some(msg.clone());
+                    self.push_log(LogLevel::Warn, None, msg);
                 }
             }
         }
@@ -986,6 +1023,18 @@ impl DiskprobeApp {
                             .clicked()
                         {
                             self.start_scan();
+                        }
+                        if self.scanning {
+                            if ui
+                                .button(
+                                    RichText::new("Cancel scan")
+                                        .strong()
+                                        .color(Color32::from_rgb(255, 100, 100)),
+                                )
+                                .clicked()
+                            {
+                                self.cancel_scan();
+                            }
                         }
                         if !self.scanning && missing_path {
                             ui.colored_label(

@@ -532,7 +532,7 @@ fn overview(ui: &mut egui::Ui, report: &Report) {
                     report.app_version.clone()
                 },
             ),
-            ("Generated (UTC)", report.generated_utc.to_rfc3339()),
+            ("Generated (UTC)", report.generated_utc.to_string()),
             ("Anomalies", report.anomalies.len().to_string()),
         ],
     );
@@ -931,7 +931,7 @@ fn timeline(ui: &mut egui::Ui, report: &Report) {
                 ui,
                 "timeline_est",
                 &[
-                    ("Estimated (UTC)", e.estimated_utc.to_rfc3339()),
+                    ("Estimated (UTC)", e.estimated_utc.to_string()),
                     ("Source", e.source.clone()),
                     ("Confidence", format!("{:.2}", e.confidence)),
                 ],
@@ -972,7 +972,7 @@ fn timeline(ui: &mut egui::Ui, report: &Report) {
                 (
                     "mkfs time (UTC)",
                     f.mkfs_time_utc
-                        .map(|d| d.to_rfc3339())
+                        .map(|d| d.to_string())
                         .unwrap_or_else(|| "n/a".into()),
                 ),
             ],
@@ -989,13 +989,13 @@ fn timeline(ui: &mut egui::Ui, report: &Report) {
             (
                 "Host first install (USBSTOR)",
                 t.host_first_install
-                    .map(|d| d.to_rfc3339())
+                    .map(|d| d.to_string())
                     .unwrap_or_else(|| "n/a".into()),
             ),
             (
                 "Host last connected (USBSTOR)",
                 t.host_last_connected
-                    .map(|d| d.to_rfc3339())
+                    .map(|d| d.to_string())
                     .unwrap_or_else(|| "n/a".into()),
             ),
             (

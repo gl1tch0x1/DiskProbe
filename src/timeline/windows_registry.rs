@@ -1,5 +1,5 @@
 use crate::error::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
@@ -22,7 +22,7 @@ fn filetime_to_dt(ft: i64) -> Option<DateTime<Utc>> {
     // FILETIME is 100-ns intervals since 1601-01-01.
     let unix_ns = (ft as i128) * 100 - 11_644_473_600i128 * 1_000_000_000i128;
     let secs = (unix_ns / 1_000_000_000) as i64;
-    DateTime::from_timestamp(secs, 0)
+    Utc.timestamp_opt(secs, 0).single()
 }
 
 #[cfg(windows)]

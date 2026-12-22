@@ -12,7 +12,6 @@
 //! detectable from the chain alone. This is tamper-*evident*, not
 //! tamper-proof.
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -175,7 +174,7 @@ impl AuditLog {
 
     pub fn append(&mut self, action: &str, detail: &str) -> io::Result<AuditEntry> {
         let seq = self.last_seq + 1;
-        let ts = Utc::now().to_rfc3339();
+        let ts = chrono::Utc::now().to_string();
         let hash = entry_hash(seq, &ts, action, detail, &self.last_hash);
         let entry = AuditEntry {
             seq,

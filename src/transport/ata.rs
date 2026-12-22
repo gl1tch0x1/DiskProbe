@@ -1,3 +1,11 @@
+//! ATA command transport for identifying and reading SMART/FARM data.
+//!
+//! This module contains platform-specific implementations for sending ATA
+//! commands to storage devices. It uses unsafe code for direct system calls
+//! which is necessary for low-level disk operations.
+
+#![allow(unsafe_code)]
+
 use crate::error::{Error, Result};
 
 fn validate_log_page_range(page: u8, count: u16) -> Result<()> {

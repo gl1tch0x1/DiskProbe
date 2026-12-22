@@ -1,3 +1,11 @@
+//! NVMe admin command transport for reading logs and identification data.
+//!
+//! This module contains platform-specific implementations for NVMe admin
+//! commands. It uses unsafe code for direct system calls which is necessary
+//! for low-level NVMe operations.
+
+#![allow(unsafe_code)]
+
 use crate::error::{Error, Result};
 
 #[cfg(target_os = "linux")]

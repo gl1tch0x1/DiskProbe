@@ -373,7 +373,7 @@ impl<'a> Scanner<'a> {
         let manifest = if self.want_manifest {
             Some(Manifest {
                 device_serial: serial.to_string(),
-                scan_utc: started_utc.to_rfc3339(),
+                scan_utc: started_utc.to_string(),
                 block_size: self.block_size(),
                 entries: std::mem::take(&mut self.entries),
                 complete,

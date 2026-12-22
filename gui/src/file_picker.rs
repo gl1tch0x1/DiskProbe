@@ -47,6 +47,19 @@ struct EntryInfo {
     size: Option<u64>,
 }
 
+#[derive(Clone)]
+struct DirCache {
+    entries: Vec<EntryInfo>,
+    timestamp: std::time::Instant,
+}
+
+impl DirCache {
+    fn is_valid(&self) -> bool {
+        // Cache is valid for 30 seconds
+        self.timestamp.elapsed().as_secs() < 30
+    }
+}
+
 pub struct FilePicker {
     pub target: PickTarget,
     pub kind: PickKind,
@@ -58,6 +71,7 @@ pub struct FilePicker {
     error: Option<String>,
     show_all: bool,
     needs_refresh: bool,
+    dir_cache: std::collections::HashMap<PathBuf, DirCache>,
 }
 
 fn absolute_dir(start: Option<&Path>) -> PathBuf {
@@ -135,6 +149,7 @@ impl FilePicker {
             error: None,
             show_all: false,
             needs_refresh: false,
+            dir_cache: std::collections::HashMap::new(),
         };
         if let Some(p) = start {
             if p.is_file() && kind == PickKind::Open {
@@ -153,6 +168,15 @@ impl FilePicker {
     }
 
     fn refresh(&mut self) {
+        // Check cache first
+        if let Some(cached) = self.dir_cache.get(&self.dir) {
+            if cached.is_valid() {
+                self.entries = cached.entries.clone();
+                self.error = None;
+                return;
+            }
+        }
+
         self.entries.clear();
         self.error = None;
         let rd = match std::fs::read_dir(&self.dir) {
@@ -192,6 +216,15 @@ impl FilePicker {
                 .cmp(&a.is_dir)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+
+        // Cache the results
+        self.dir_cache.insert(
+            self.dir.clone(),
+            DirCache {
+                entries: self.entries.clone(),
+                timestamp: std::time::Instant::now(),
+            },
+        );
     }
 
     fn go_dir(&mut self, path: PathBuf) {

@@ -183,7 +183,7 @@ pub fn render_report_html(report: &Report) -> String {
          <p class=\"muted\">Schema <code>{}</code> · DiskProbe {} · generated {}</p>\n",
         escape_html(&report.schema),
         escape_html(&report.app_version),
-        escape_html(&report.generated_utc.to_rfc3339())
+        escape_html(&report.generated_utc.to_string())
     ));
 
     // ------------------------------------------------------------ verdict
@@ -442,7 +442,7 @@ pub fn render_report_html(report: &Report) -> String {
                 escape_html(p.status.tag()),
                 opt_num(p.bytes_collected),
                 p.timestamp_utc
-                    .map(|t| escape_html(&t.to_rfc3339()))
+                    .map(|t| escape_html(&t.to_string()))
                     .unwrap_or_else(nothing),
                 opt_str(p.detail.as_deref())
             ));
@@ -465,7 +465,7 @@ pub fn render_deep_html(deep: &DeepAnalysis) -> String {
         "<h1>DiskProbe deep analysis</h1><p class=\"muted\">Schema <code>{}</code> · DiskProbe {} · generated {} · target <code>{}</code> · size {}</p>\n",
         escape_html(&deep.schema),
         escape_html(&deep.app_version),
-        escape_html(&deep.generated_utc.to_rfc3339()),
+        escape_html(&deep.generated_utc.to_string()),
         escape_html(&deep.target),
         opt_num(deep.size_bytes)
     ));

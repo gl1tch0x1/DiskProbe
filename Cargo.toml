@@ -4,6 +4,7 @@ version = "0.4.0"
 edition = "2021"
 description = "Low-level disk forensic probe: SMART/FARM/IDENTIFY/NVMe + raw media diff"
 license = "MIT OR Apache-2.0"
+rust-version = "1.70"
 
 [workspace]
 members = ["gui"]
@@ -41,11 +42,21 @@ serde_json = "1.0"
 opt-level = 2
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.52"
-windows-sys = { version = "0.59", features = [
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_Storage_IscsiDisc",
     "Win32_UI_Shell",
 ] }
+
+[lints.rust]
+unsafe_code = "warn"
+unused_extern_crates = "warn"
+unused_imports = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"

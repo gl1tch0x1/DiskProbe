@@ -1,5 +1,5 @@
 use crate::model::FilesystemTimes;
-use chrono::DateTime;
+use chrono::{TimeZone, Utc};
 
 /// Read the ext2/3/4 superblock at offset 1024 on the given device path.
 /// Useful for partition devices (e.g. /dev/sda1) where the filesystem is at
@@ -19,7 +19,7 @@ pub fn read_ext_superblock(path: &std::path::Path) -> Option<FilesystemTimes> {
     }
     let mkfs = u32::from_le_bytes([buf[264], buf[265], buf[266], buf[267]]) as i64;
     let mkfs_utc = if mkfs > 0 {
-        DateTime::from_timestamp(mkfs, 0)
+        Utc.timestamp_opt(mkfs, 0).single()
     } else {
         None
     };

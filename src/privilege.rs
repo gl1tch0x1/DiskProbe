@@ -2,6 +2,11 @@
 //!
 //! Raw block-device access and ATA/NVMe pass-through require root on Linux and
 //! macOS, and an elevated (Administrator) token on Windows.
+//!
+//! This module uses unsafe code for platform-specific system calls to check
+//! user privileges, which is necessary for low-level system operations.
+
+#![allow(unsafe_code)]
 
 use crate::error::{Error, Result};
 

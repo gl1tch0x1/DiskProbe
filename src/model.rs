@@ -343,7 +343,6 @@ pub struct SmartAttribute {
 pub struct TimelineSection {
     pub allocation_time_estimate: Option<AllocationEstimate>,
     pub filesystem: Option<FilesystemTimes>,
-    #[serde(default)]
     pub host_first_install: Option<DateTime<Utc>>,
     #[serde(default)]
     pub host_last_connected: Option<DateTime<Utc>>,

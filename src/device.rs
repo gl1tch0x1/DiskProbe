@@ -1,3 +1,10 @@
+//! Device discovery and management for storage devices.
+//!
+//! This module handles enumeration and metadata collection for block devices.
+//! It uses unsafe code for platform-specific ioctl calls.
+
+#![allow(unsafe_code)]
+
 use crate::error::{Error, Result};
 use crate::model::DeviceSummary;
 use std::fs::File;
