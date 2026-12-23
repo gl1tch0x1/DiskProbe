@@ -23,6 +23,9 @@ pub enum Error {
     #[error("permission denied: {0}")]
     Permission(String),
 
+    #[error("{0}")]
+    Cancelled(String),
+
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 }

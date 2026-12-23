@@ -64,9 +64,11 @@ fn nvme_global_data_erased_bit() {
 
 #[test]
 fn supported_pages_parsing() {
-    let mut buf = [0u8; 4];
-    buf[0] = 0b0000_0110;
-    buf[1] = 0b0000_0010;
+    // NVMe LID 0x00 is 256 4-byte LE descriptors; bit 0 (LSUPP) marks support.
+    let mut buf = [0u8; 1024];
+    for lid in [1usize, 2, 9] {
+        buf[lid * 4..lid * 4 + 4].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    }
     let lids = diskprobe::logs::nvme_logs::parse_supported_pages(&buf);
     assert!(lids.contains(&1));
     assert!(lids.contains(&2));
@@ -75,9 +77,10 @@ fn supported_pages_parsing() {
 
 #[test]
 fn supported_pages_ignores_bits_beyond_lid_range() {
-    let mut buf = vec![0u8; 1024];
-    buf[0] = 0x02; // LID 1
-    buf[100] = 0xFF; // bits 800..807 -> outside 256-LID range, must be ignored
+    let mut buf = vec![0u8; 2048];
+    buf[4] = 0x01; // LID 1: LSUPP bit set
+    buf[20] = 0x02; // LID 5: bit 1 set, not LSUPP
+    buf[1200] = 0xFF; // beyond 256*4 = 1024 bytes, must be ignored
     let lids = diskprobe::logs::nvme_logs::parse_supported_pages(&buf);
     assert_eq!(lids, vec![1]);
 }
@@ -496,6 +499,56 @@ fn scan_failure_at_end_is_partial() {
 }
 
 #[test]
+fn cancellable_media_scan_stops_between_segments() {
+    use diskprobe::media::scan::scan_reader_one_pass_cancellable;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CountingReader<'a> {
+        data: &'a [u8],
+        reads: std::cell::Cell<u64>,
+    }
+    impl PositionalRead for CountingReader<'_> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            let off = offset as usize;
+            if off >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - off);
+            buf[..n].copy_from_slice(&self.data[off..off + n]);
+            Ok(n)
+        }
+    }
+
+    let data = pattern_data(65536);
+    let reader = CountingReader {
+        data: &data,
+        reads: std::cell::Cell::new(0),
+    };
+    let cancel = AtomicBool::new(false);
+    // Request cancellation once the first segment (4096 bytes) is reported.
+    let res = scan_reader_one_pass_cancellable(
+        &reader,
+        65536,
+        &test_config(),
+        true,
+        "SN",
+        &mut |done, _total| {
+            if done > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        Some(&cancel),
+    );
+    assert_eq!(reader.reads.get(), 1, "no segment may be read after cancel");
+    assert_eq!(res.media.bytes_scanned, 4096);
+    assert!(
+        !res.media.is_complete(),
+        "a cancelled pass must not look like a completed scan"
+    );
+}
+
+#[test]
 fn scan_multiple_failed_ranges_are_all_recorded() {
     let data = pattern_data(8192);
     let reader = FaultyReader::failing(data, &[(512, 1024), (7168, 7680)]);
@@ -678,7 +731,8 @@ fn nvme_error_info_and_firmware_slot_parsing() {
 
     let mut fw = [0u8; 512];
     fw[0] = 2; // active slot 2 (bits 2..0)
-    fw[64..64 + 5].copy_from_slice(b"FW2.0");
+    // FRS2 occupies bytes 16..24 (8-byte ASCII starting at byte 8 + (slot-1)*8).
+    fw[16..16 + 5].copy_from_slice(b"FW2.0");
     let (slot, rev) = nvme_logs::parse_firmware_slot_info(&fw);
     assert_eq!(slot, Some(2));
     assert_eq!(rev.as_deref(), Some("FW2.0"));

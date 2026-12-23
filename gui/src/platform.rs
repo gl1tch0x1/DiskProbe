@@ -85,3 +85,74 @@ fn relaunch_path(exe: &std::path::Path) -> Result<(), String> {
 fn relaunch_path(_exe: &std::path::Path) -> Result<(), String> {
     Err("automatic elevation is not supported on this platform; restart the app as an administrator.".into())
 }
+
+/// Reveal `path` in the platform file manager (selecting the file when the
+/// file exists, otherwise opening its parent directory).
+pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // `explorer.exe` parses its own command line (not the usual argv
+        // rules), so `raw_arg` passes `/select,"<path>"` verbatim. Explorer
+        // also resolves `/select` most reliably against an absolute path.
+        let absolute = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        let target = if absolute.exists() {
+            format!("/select,\"{}\"", absolute.to_string_lossy())
+        } else if let Some(parent) = absolute
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+        {
+            // Target does not exist yet: open its folder instead.
+            format!("\"{}\"", parent.to_string_lossy())
+        } else {
+            format!("\"{}\"", absolute.to_string_lossy())
+        };
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.raw_arg(target);
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not open Explorer: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let arg = if p.exists() {
+            format!("-R{}", p.to_string_lossy())
+        } else {
+            p.parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string())
+        };
+        std::process::Command::new("open")
+            .arg(arg)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not open Finder: {e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if p.is_dir() {
+            p.to_path_buf()
+        } else {
+            p.parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not open file manager: {e}"))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = p;
+        Err("opening the file manager is not supported on this platform.".into())
+    }
+}

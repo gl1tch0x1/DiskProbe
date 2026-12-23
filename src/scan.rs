@@ -4,13 +4,14 @@
 //! the process can be surfaced to the user instead of being hidden behind
 //! `eprintln!` warnings.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model;
 use crate::privilege;
 use crate::{
     device, health, hidden_area, identify, logs, media, partitions, scoring, timeline, transport,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanStage {
@@ -265,12 +266,54 @@ impl<'a, F: FnMut(ScanEvent)> Emitter<'a, F> {
 pub fn scan_device_with_progress<F>(
     path: &Path,
     opts: &ScanOptions,
+    emit: F,
+) -> Result<model::Report>
+where
+    F: FnMut(ScanEvent),
+{
+    scan_device_inner(path, opts, emit, None)
+}
+
+/// Like [`scan_device_with_progress`], with cooperative cancellation.
+///
+/// When `cancel` is set, the scan stops at the next read segment or stage
+/// boundary and returns [`Error::Cancelled`]. A cancelled scan produces no
+/// report, so partial work can never be mistaken for a completed probe.
+pub fn scan_device_cancellable<F>(
+    path: &Path,
+    opts: &ScanOptions,
+    emit: F,
+    cancel: &AtomicBool,
+) -> Result<model::Report>
+where
+    F: FnMut(ScanEvent),
+{
+    scan_device_inner(path, opts, emit, Some(cancel))
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel
+        .map(|c| c.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+fn scan_cancelled_error() -> Error {
+    Error::Cancelled("scan cancelled by user".into())
+}
+
+fn scan_device_inner<F>(
+    path: &Path,
+    opts: &ScanOptions,
     mut emit: F,
+    cancel: Option<&AtomicBool>,
 ) -> Result<model::Report>
 where
     F: FnMut(ScanEvent),
 {
     privilege::require_elevated()?;
+    if is_cancelled(cancel) {
+        return Err(scan_cancelled_error());
+    }
 
     let has_media = !opts.no_media;
     let has_manifest = has_media && opts.manifest_path.is_some();
@@ -346,6 +389,9 @@ where
     let mut gpl_selftest_last_status: Option<u8> = None;
 
     // --------------------------------------------------------------- Identify
+    if is_cancelled(cancel) {
+        return Err(scan_cancelled_error());
+    }
     em.progress(ScanStage::Identify, 0.0, "Reading identity", 0, 1, "steps");
     if !is_nvme {
         em.log(
@@ -641,7 +687,59 @@ where
         );
     }
 
+    // Fallback to OS-level device descriptor when low-level pass-through did
+    // not return model, firmware, or serial (common over USB bridges, RAID,
+    // virtual disks, or restrictive Windows storage drivers).
+    if identity.model.is_none() || identity.firmware.is_none() || identity.serial.is_none() {
+        if let Some(os_id) = device::query_os_identity(&file) {
+            let mut filled: Vec<&str> = Vec::new();
+            if identity.model.is_none() {
+                if let Some(m) = os_id.model {
+                    identity.model = Some(m);
+                    filled.push("model");
+                }
+            }
+            if identity.firmware.is_none() {
+                if let Some(f) = os_id.firmware {
+                    identity.firmware = Some(f);
+                    filled.push("firmware");
+                }
+            }
+            if identity.serial.is_none() {
+                if let Some(s) = os_id.serial {
+                    identity.serial = Some(s);
+                    filled.push("serial");
+                }
+            }
+            if !filled.is_empty() {
+                let detail = format!(
+                    "fallback filled {} (bus={}; model={} firmware={} serial={})",
+                    filled.join(", "),
+                    os_id.bus_type.as_deref().unwrap_or("unknown"),
+                    identity.model.as_deref().unwrap_or("n/a"),
+                    identity.firmware.as_deref().unwrap_or("n/a"),
+                    identity.serial.as_deref().unwrap_or("n/a"),
+                );
+                prov_collected(
+                    &mut provenance,
+                    OS_SOURCE,
+                    "IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceProperty)",
+                    0,
+                    detail.clone(),
+                );
+                em.log(
+                    LogLevel::Info,
+                    ScanStage::Identify,
+                    format!("OS identity fallback: {detail}"),
+                );
+            }
+        }
+    }
+
     // ------------------------------------------------------------------- Logs
+    if is_cancelled(cancel) {
+        return Err(scan_cancelled_error());
+    }
     em.progress(
         ScanStage::Logs,
         0.0,
@@ -651,6 +749,31 @@ where
         "steps",
     );
     if is_nvme {
+        // Even if Identify Controller failed, still try to query Supported Log
+        // Pages (0x00) and mandatory SMART/Health (0x02) on NVMe handles.
+        if nvme.is_none() {
+            em.log(
+                LogLevel::Warn,
+                ScanStage::Logs,
+                "NVMe controller identity unavailable; probing supported/SMART log pages directly",
+            );
+            nvme = Some(model::NvmeSection {
+                serial: identity.serial.clone(),
+                model: identity.model.clone(),
+                firmware: identity.firmware.clone(),
+                vendor_id: None,
+                subsystem_vendor_id: None,
+                nguid: None,
+                eui64: None,
+                supported_log_ids: Vec::new(),
+                global_data_erased: None,
+                data_units_written: None,
+                percentage_used: None,
+                error_log_error_count: None,
+                firmware_active_slot: None,
+                firmware_active_slot_revision: None,
+            });
+        }
         if let Some(ref mut s) = nvme {
             em.log(
                 LogLevel::Info,
@@ -971,6 +1094,22 @@ where
                 ScanStage::Logs,
                 "NVMe controller identity unavailable; log pages skipped",
             );
+        }
+        if let Some(ref s) = nvme {
+            let any_nvme_data = s.vendor_id.is_some()
+                || s.subsystem_vendor_id.is_some()
+                || s.nguid.is_some()
+                || s.eui64.is_some()
+                || !s.supported_log_ids.is_empty()
+                || s.global_data_erased.is_some()
+                || s.data_units_written.is_some()
+                || s.percentage_used.is_some()
+                || s.error_log_error_count.is_some()
+                || s.firmware_active_slot.is_some()
+                || s.firmware_active_slot_revision.is_some();
+            if !any_nvme_data {
+                nvme = None;
+            }
         }
         em.progress(ScanStage::Logs, 1.0, "NVMe logs complete", 1, 1, "steps");
     } else {
@@ -1333,6 +1472,9 @@ where
     }
 
     // --------------------------------------------------------------- Timeline
+    if is_cancelled(cancel) {
+        return Err(scan_cancelled_error());
+    }
     em.progress(
         ScanStage::Timeline,
         0.0,
@@ -1346,7 +1488,8 @@ where
         ScanStage::Timeline,
         "Reading ext2/3/4 superblock timestamp (offset 1024)",
     );
-    let fs_times = timeline::filesystem::read_ext_superblock(path);
+    let path_label = path.to_string_lossy().to_string();
+    let fs_times = timeline::filesystem::read_ext_superblock_from(&file, &path_label);
     match fs_times.as_ref() {
         Some(f) => prov_collected(
             &mut provenance,
@@ -1451,6 +1594,9 @@ where
     em.progress(ScanStage::Timeline, 1.0, "Timeline complete", 1, 1, "steps");
 
     // ------------------------------------------------------------------ Media
+    if is_cancelled(cancel) {
+        return Err(scan_cancelled_error());
+    }
     let logical = identity
         .logical_sector_size
         .map(|s| s as u64)
@@ -1459,11 +1605,10 @@ where
         .capacity_lba
         .and_then(|l| l.checked_mul(logical))
         .filter(|&c| c > 0);
-    // OS-reported capacity is collected independently so an identity-vs-OS
-    // discrepancy stays visible in the report instead of being overwritten.
-    let os_capacity: Option<u64> = if opts.no_media {
-        None
-    } else {
+    // OS-reported capacity is collected independently (including during a
+    // Metadata Probe) so partition analysis can run even when pass-through
+    // IDENTIFY fails, and so identity-vs-OS discrepancies stay visible.
+    let os_capacity: Option<u64> = {
         let v = device::file_size(&file, path).filter(|&c| c > 0);
         match v {
             Some(c) => {
@@ -1552,7 +1697,7 @@ where
             },
         };
         let serial_for_manifest = identity.serial.clone().unwrap_or_else(|| "unknown".into());
-        let mut res = media::scan::scan_reader_one_pass(
+        let mut res = media::scan::scan_reader_one_pass_cancellable(
             &file,
             cap,
             &config,
@@ -1576,7 +1721,14 @@ where
                     "bytes",
                 );
             },
+            cancel,
         );
+        if is_cancelled(cancel) {
+            // The media scan stopped early at our request. Discard the
+            // partial result: a cancelled run must not be logged or reported
+            // as a completed (or partial) media scan.
+            return Err(scan_cancelled_error());
+        }
         let built_manifest = res.manifest.take();
         {
             if res.media.is_complete() {
@@ -1766,6 +1918,9 @@ where
     }
 
     // ----------------------------------------------------------- Partitions
+    if is_cancelled(cancel) {
+        return Err(scan_cancelled_error());
+    }
     let mut partitions_section: Option<partitions::PartitionSection> = None;
     if let Some(cap) = capacity {
         em.progress(
@@ -1831,6 +1986,20 @@ where
             ScanStage::Partitions,
             1.0,
             "Partition analysis complete",
+            1,
+            1,
+            "steps",
+        );
+    } else {
+        em.log(
+            LogLevel::Warn,
+            ScanStage::Partitions,
+            "Partition analysis skipped: capacity could not be determined",
+        );
+        em.progress(
+            ScanStage::Partitions,
+            1.0,
+            "Partition analysis skipped",
             1,
             1,
             "steps",

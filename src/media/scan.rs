@@ -20,6 +20,7 @@ use crate::model::{Anomaly, CollectionStatus, MediaSection, Severity, Unreadable
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Upper bound on the streamed read buffer. A library caller cannot force an
@@ -131,7 +132,8 @@ struct Scanner<'a> {
     capacity: u64,
     started: Instant,
 
-    buf: Vec<u8>,
+    // Read buffer is kept outside `Scanner` inside the scan loop so each
+    // segment can be fed as a borrowed slice without cloning 1 MiB per chunk.
     // Whole-range hashing stays valid only while a contiguous prefix from
     // offset 0 has been read without any gap.
     complete_hasher: Sha256,
@@ -168,7 +170,6 @@ impl<'a> Scanner<'a> {
             want_manifest,
             capacity,
             started: Instant::now(),
-            buf: vec![0u8; effective_chunk(config) as usize],
             complete_hasher: Sha256::new(),
             complete_prefix_ok: true,
             read_ranges_hasher: Sha256::new(),
@@ -299,17 +300,19 @@ impl<'a> Scanner<'a> {
                 sha256: if self.block_failed {
                     String::new()
                 } else {
-                    format!("{:x}", self.block_hasher.clone().finalize())
+                    let hasher = std::mem::replace(&mut self.block_hasher, Sha256::new());
+                    format!("{:x}", hasher.finalize())
                 },
                 nonzero: !self.block_failed && self.block_nonzero,
                 readable: !self.block_failed,
                 bytes_read: self.block_bytes_read,
             });
+        } else {
+            self.block_hasher = Sha256::new();
         }
         self.block_index += 1;
         self.block_start = self.block_start.saturating_add(self.block_size());
         self.block_cursor = self.block_start;
-        self.block_hasher = Sha256::new();
         self.block_bytes_read = 0;
         self.block_failed = false;
         self.block_nonzero = false;
@@ -430,17 +433,39 @@ pub fn scan_reader_one_pass<R: PositionalRead>(
     serial: &str,
     progress: &mut dyn FnMut(u64, u64),
 ) -> OnePassResult {
+    scan_reader_one_pass_cancellable(
+        reader, capacity, config, want_manifest, serial, progress, None,
+    )
+}
+
+/// Like [`scan_reader_one_pass`], but stops between read segments (and before
+/// each retry attempt) once `cancel` becomes true. In that case the returned
+/// result is only partial work and must not be reported as a completed scan.
+pub fn scan_reader_one_pass_cancellable<R: PositionalRead>(
+    reader: &R,
+    capacity: u64,
+    config: &MediaScanConfig,
+    want_manifest: bool,
+    serial: &str,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: Option<&AtomicBool>,
+) -> OnePassResult {
+    let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
     let started_utc = chrono::Utc::now();
+    let chunk = effective_chunk(config);
+    let mut buf = vec![0u8; chunk as usize];
     let mut sc = Scanner::new(config, want_manifest, capacity);
     progress(0, capacity);
 
-    let chunk = effective_chunk(config);
     // Fallback reads are never larger than a streamed segment.
     let unit = config.fallback_unit.clamp(1, chunk);
     let block_size = config.block_size.max(1);
     let mut offset: u64 = 0;
 
-    while offset < capacity {
+    'segments: while offset < capacity {
+        if is_cancelled() {
+            break;
+        }
         // Segments never cross a manifest block boundary.
         let next_block = ((offset / block_size) + 1).saturating_mul(block_size);
         let segment_end = offset.saturating_add(chunk).min(next_block).min(capacity);
@@ -451,8 +476,11 @@ pub fn scan_reader_one_pass<R: PositionalRead>(
         let mut filled = 0usize;
         let mut failure: Option<(io::Error, bool)> = None;
         for _ in 0..=config.max_retries {
+            if is_cancelled() {
+                break 'segments;
+            }
             attempts += 1;
-            let (n, f) = fill_segment(reader, &mut sc.buf[..want], offset);
+            let (n, f) = fill_segment(reader, &mut buf[..want], offset);
             filled = n;
             failure = f;
             if failure.is_none() {
@@ -461,8 +489,7 @@ pub fn scan_reader_one_pass<R: PositionalRead>(
         }
 
         let Some((error, hit_eof)) = failure else {
-            let bytes: Vec<u8> = sc.buf[..want].to_vec();
-            sc.feed(&bytes, offset);
+            sc.feed(&buf[..want], offset);
             offset = segment_end;
             progress(offset, capacity);
             continue;
@@ -472,8 +499,7 @@ pub fn scan_reader_one_pass<R: PositionalRead>(
         // Bytes read before the failure in the last fill are real source
         // bytes: feed that prefix, then handle the remainder.
         if filled > 0 {
-            let prefix: Vec<u8> = sc.buf[..filled].to_vec();
-            sc.feed(&prefix, offset);
+            sc.feed(&buf[..filled], offset);
             offset += filled as u64;
         }
 
@@ -491,14 +517,20 @@ pub fn scan_reader_one_pass<R: PositionalRead>(
         // extra attempt per unit.
         let mut truncated = false;
         while offset < segment_end {
+            if is_cancelled() {
+                break 'segments;
+            }
             let unit_end = offset.saturating_add(unit).min(segment_end);
             let uwant = (unit_end - offset) as usize;
             let mut unit_attempts: u32 = 0;
             let mut ufilled = 0usize;
             let mut ufailure: Option<(io::Error, bool)> = None;
             for _ in 0..=config.max_retries.min(1) {
+                if is_cancelled() {
+                    break 'segments;
+                }
                 unit_attempts += 1;
-                let (n, f) = fill_segment(reader, &mut sc.buf[..uwant], offset);
+                let (n, f) = fill_segment(reader, &mut buf[..uwant], offset);
                 ufilled = n;
                 ufailure = f;
                 if ufailure.is_none() {
@@ -507,16 +539,14 @@ pub fn scan_reader_one_pass<R: PositionalRead>(
             }
             match ufailure {
                 None => {
-                    let bytes: Vec<u8> = sc.buf[..uwant].to_vec();
-                    sc.feed(&bytes, offset);
+                    sc.feed(&buf[..uwant], offset);
                     offset = unit_end;
                 }
                 Some((uerror, ueof)) => {
                     let utext = err_text(&uerror);
                     if ueof {
                         if ufilled > 0 {
-                            let prefix: Vec<u8> = sc.buf[..ufilled].to_vec();
-                            sc.feed(&prefix, offset);
+                            sc.feed(&buf[..ufilled], offset);
                             offset += ufilled as u64;
                         }
                         sc.note_unreadable(offset, capacity, unit_attempts, Some(utext));

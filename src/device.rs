@@ -49,8 +49,8 @@ fn non_empty(s: String) -> Option<String> {
 }
 
 #[cfg(any(windows, test))]
-fn windows_bus_type(code: u64) -> Option<(&'static str, &'static str)> {
-    Some(match code {
+fn windows_bus_type(code: u64) -> (&'static str, &'static str) {
+    match code {
         0 => ("Unknown", "ata"),
         1 => ("SCSI", "ata"),
         2 => ("ATAPI", "ata"),
@@ -71,8 +71,11 @@ fn windows_bus_type(code: u64) -> Option<(&'static str, &'static str)> {
         17 => ("NVMe", "nvme"),
         18 => ("SCM", "ata"),
         19 => ("UFS", "ata"),
-        _ => return None,
-    })
+        // Newer/less common bus types must not make a physical disk vanish
+        // from the device list: show it as Unknown and let the probe's
+        // transport detection decide how to talk to it.
+        _ => ("Unknown", "ata"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -152,28 +155,123 @@ pub fn list_devices() -> Result<Vec<DeviceEntry>> {
 // Windows
 // ---------------------------------------------------------------------------
 
+/// Run a PowerShell snippet without showing a console window, with a bounded
+/// wait so a stuck WMI/CIM provider cannot hang device enumeration forever.
+#[cfg(windows)]
+fn run_powershell(script: &str) -> Result<String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // GUI processes have no console; without CREATE_NO_WINDOW every refresh
+    // would flash a console window on the user's desktop.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ENUMERATION_TIMEOUT: Duration = Duration::from_secs(15);
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        candidates.push(
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        );
+    }
+    candidates.push(PathBuf::from("powershell"));
+
+    let mut last_err = None;
+    for exe in candidates {
+        let spawned = Command::new(&exe)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        // Drain pipes on helper threads so a chatty provider cannot block on
+        // a full pipe while we watch the timeout.
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_thread = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut p) = stdout_pipe {
+                let _ = p.read_to_string(&mut s);
+            }
+            s
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut p) = stderr_pipe {
+                let _ = p.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if started.elapsed() >= ENUMERATION_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_thread.join();
+                        let _ = err_thread.join();
+                        return Err(Error::Unsupported(format!(
+                            "PowerShell/CIM device enumeration did not finish within {} s",
+                            ENUMERATION_TIMEOUT.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(Error::Io(e));
+                }
+            }
+        };
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+        if !status.success() {
+            return Err(Error::Unsupported(format!(
+                "could not enumerate physical drives via PowerShell/CIM: {}",
+                stderr.trim()
+            )));
+        }
+        return Ok(stdout);
+    }
+    Err(Error::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "powershell.exe was not found",
+        )
+    })))
+}
+
 #[cfg(windows)]
 pub fn list_devices() -> Result<Vec<DeviceEntry>> {
     use serde_json::Value;
-    use std::process::Command;
 
     // MSFT_Disk (Storage management namespace) exposes a numeric BusType that
     // matches STORAGE_BUS_TYPE (7=USB, 11=SATA, 17=NVMe, ...). Win32_DiskDrive
     // reports InterfaceType="IDE" for SATA drives, which is useless for
     // choosing the transport, so it is only used as a fallback.
     let script = r#"Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Disk | Select-Object Number,Model,SerialNumber,Size,BusType | ConvertTo-Json -Compress"#;
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .map_err(Error::Io)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(Error::Unsupported(format!(
-            "could not enumerate physical drives via PowerShell/CIM: {stderr}"
-        )));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let text = text.trim();
+    let stdout = run_powershell(script)?;
+    let text = stdout.trim();
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -198,9 +296,7 @@ pub fn list_devices() -> Result<Vec<DeviceEntry>> {
             continue;
         };
         let bus_code = item.get("BusType").and_then(as_u64).unwrap_or(0);
-        let Some((bus, transport)) = windows_bus_type(bus_code) else {
-            continue;
-        };
+        let (bus, transport) = windows_bus_type(bus_code);
         out.push(DeviceEntry {
             path: format!(r"\\.\PhysicalDrive{number}"),
             transport: transport.to_string(),
@@ -341,6 +437,111 @@ pub fn open_device(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Basic identity metadata exposed by the OS storage stack without requiring
+/// raw ATA/NVMe pass-through (used as a fallback when pass-through is blocked
+/// by a USB bridge, RAID controller, virtual disk, or restrictive driver).
+#[derive(Debug, Clone, Default)]
+pub struct OsDeviceIdentity {
+    pub model: Option<String>,
+    pub firmware: Option<String>,
+    pub serial: Option<String>,
+    pub bus_type: Option<String>,
+    pub transport: Option<String>,
+}
+
+/// Query OS-level device identity metadata for an opened device handle.
+/// On Windows this issues `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceProperty`),
+/// which works over USB, SATA, NVMe, RAID, and virtual storage handles even when
+/// ATA/NVMe pass-through fails.
+pub fn query_os_identity(file: &File) -> Option<OsDeviceIdentity> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Ioctl::{
+            PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+            STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut buf = [0u8; 4096];
+        let mut returned: u32 = 0;
+        // SAFETY: `query` is a valid repr(C) input struct and `buf` is a valid
+        // output buffer for the duration of the ioctl call.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle() as _,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &query as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        let desc_size = std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
+        if ok == 0 || (returned as usize) < desc_size {
+            return None;
+        }
+        let valid_len = (returned as usize).min(buf.len());
+        // SAFETY: `returned >= size_of::<STORAGE_DEVICE_DESCRIPTOR>()` and we
+        // copy out the header with `read_unaligned` to avoid alignment UB.
+        let desc = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR)
+        };
+
+        let read_cstr = |offset: u32| -> Option<String> {
+            let off = offset as usize;
+            if off == 0 || off >= valid_len {
+                return None;
+            }
+            let slice = &buf[off..valid_len];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            let s = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+
+        let vendor = read_cstr(desc.VendorIdOffset);
+        let product = read_cstr(desc.ProductIdOffset);
+        let model = match (vendor, product) {
+            (Some(v), Some(p)) if !p.to_lowercase().starts_with(&v.to_lowercase()) => {
+                Some(format!("{v} {p}"))
+            }
+            (_, Some(p)) => Some(p),
+            (Some(v), None) => Some(v),
+            (None, None) => None,
+        };
+        let firmware = read_cstr(desc.ProductRevisionOffset);
+        let serial = read_cstr(desc.SerialNumberOffset);
+        let (bus, transport) = windows_bus_type(desc.BusType as u64);
+
+        if model.is_none() && firmware.is_none() && serial.is_none() && desc.BusType == 0 {
+            return None;
+        }
+        Some(OsDeviceIdentity {
+            model,
+            firmware,
+            serial,
+            bus_type: Some(bus.to_string()),
+            transport: Some(transport.to_string()),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        None
+    }
+}
+
 /// Best-effort byte capacity for an opened device. Used for the media scan
 /// when the transport does not expose an IDENTIFY capacity (e.g. on Windows
 /// or macOS, where ATA/NVMe pass-through is not available).
@@ -407,11 +608,11 @@ mod windows_bus_type_tests {
 
     #[test]
     fn windows_storage_bus_types_map_to_the_correct_bus() {
-        assert_eq!(windows_bus_type(8), Some(("RAID", "ata")));
-        assert_eq!(windows_bus_type(10), Some(("SAS", "ata")));
-        assert_eq!(windows_bus_type(13), Some(("MMC", "ata")));
-        assert_eq!(windows_bus_type(17), Some(("NVMe", "nvme")));
-        assert_eq!(windows_bus_type(19), Some(("UFS", "ata")));
-        assert_eq!(windows_bus_type(20), None);
+        assert_eq!(windows_bus_type(8), ("RAID", "ata"));
+        assert_eq!(windows_bus_type(10), ("SAS", "ata"));
+        assert_eq!(windows_bus_type(13), ("MMC", "ata"));
+        assert_eq!(windows_bus_type(17), ("NVMe", "nvme"));
+        assert_eq!(windows_bus_type(19), ("UFS", "ata"));
+        assert_eq!(windows_bus_type(20), ("Unknown", "ata"));
     }
 }
